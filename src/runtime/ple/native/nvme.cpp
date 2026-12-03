@@ -146,9 +146,16 @@ static constexpr ULONG COMPLETION_BATCH_MAX = 64;
 
 struct ParallelLane;
 
+static DWORD flat_read_flags() noexcept {
+    wchar_t value[2]{};
+    const bool buffered = GetEnvironmentVariableW(L"MBX_PLE_NVME_BUFFERED", value, 2) == 1 && value[0] == L'1';
+    return FILE_FLAG_OVERLAPPED | (buffered ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_NO_BUFFERING);
+}
+
 struct FlatFile {
     Handle file, port;
     std::wstring path_name;
+    const DWORD read_flags;
     std::mutex dispatch_mutex;
     std::shared_ptr<ParallelLane> lane;
     std::shared_ptr<PagePool> page_pool;
@@ -157,8 +164,8 @@ struct FlatFile {
     std::mutex mutex;
     std::vector<std::shared_ptr<ReadBuffers>> failed;
     std::shared_ptr<ReadBuffers> cached;
-    explicit FlatFile(const std::wstring& path) : file(CreateFileW(path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr)), bytes(0) {
+    FlatFile(const std::wstring& path, DWORD flags) : file(CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ, nullptr, OPEN_EXISTING, flags, nullptr)), read_flags(flags), bytes(0) {
         if (file.value == INVALID_HANDLE_VALUE) throw std::runtime_error("flat file open");
         path_name = path;
         bytes = length(file.value);
@@ -228,7 +235,7 @@ API int mbx_t_ok2(const char* path, int64_t rows, int cp, int cs) noexcept {
 API int mbx_t_ok(const char* path, int64_t rows) noexcept { return mbx_t_ok2(path, rows, 80, 16); }
 API int mbx_t_fd(const char* path) noexcept {
     try {
-        auto file = std::make_shared<FlatFile>(wide(path));
+        auto file = std::make_shared<FlatFile>(wide(path), flat_read_flags());
         std::lock_guard guard(files_mutex);
         int id = next_file.fetch_add(1);
         if (id <= 0) return -EMFILE;
@@ -351,7 +358,8 @@ struct ParallelLane {
     int cp = 0, cs = 0, result = -EIO;
     unsigned qd = 0;
 
-    explicit ParallelLane(const std::wstring& path) : child(std::make_shared<FlatFile>(path)) {
+    explicit ParallelLane(const FlatFile& primary) :
+        child(std::make_shared<FlatFile>(primary.path_name, primary.read_flags)) {
         request.value = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         done.value = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (!request.value || !done.value) throw std::runtime_error("lane events");
@@ -463,7 +471,7 @@ API int mbx_t_read(int descriptor, const int64_t* rows, int64_t count, void* pac
         for (int64_t i = 0; i < count; ++i)
             if (rows[i] < 0 || static_cast<uint64_t>(rows[i]) / layout.rows_per_page >= file->bytes / PAGE_BYTES) return -EINVAL;
         if (!partition_idle_cache(file,true)) return -EIO;
-        if (!file->lane) file->lane = std::make_shared<ParallelLane>(file->path_name);
+        if (!file->lane) file->lane = std::make_shared<ParallelLane>(*file);
         auto& lane = *file->lane;
         lane.child->page_pool=file->page_pool;lane.child->pooled_view=file->helper_view;lane.child->cached=file->helper_view;
         int64_t first = (count + 1) / 2, second = count - first;

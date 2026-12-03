@@ -1,0 +1,3581 @@
+diff --git a/vllm/model_executor/layers/mamba/abstract.py b/vllm/model_executor/layers/mamba/abstract.py
+index 5322f899dd635a6604dd34d2398684fb8a4b2a0a..7f1ad6207d59fe103d8df0a44965a0c71b0cae45 100644
+--- a/vllm/model_executor/layers/mamba/abstract.py
++++ b/vllm/model_executor/layers/mamba/abstract.py
+@@ -2,11 +2,11 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from abc import abstractmethod
+ from collections.abc import Iterable
+-from math import prod
++from math import lcm, prod
+ 
+ import torch
+ 
+-from vllm.config import VllmConfig
++from vllm.config import VllmConfig, get_layers_from_vllm_config
+ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+ from vllm.utils.torch_utils import get_dtype_size
+ from vllm.v1.attention.backend import AttentionBackend
+@@ -62,6 +62,13 @@ class MambaBase(AttentionLayerBase):
+     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
+         pass
+ 
++    def get_prefill_checkpoint_alignment(self) -> int | None:
++        """Token alignment of the checkpoint offsets this layer can export from
++        inside a prefill, if any; in align mode, the platform makes Mamba blocks
++        multiples of it.
++        """
++        return None
++
+     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
+         mamba_block_size = vllm_config.cache_config.mamba_block_size
+         assert mamba_block_size is not None
+@@ -86,3 +93,21 @@ class MambaBase(AttentionLayerBase):
+     def get_attn_backend(self) -> type[AttentionBackend]:
+         """Get the attention backend class for this Mamba layer."""
+         return get_mamba_attn_backend(self.mamba_type)
++
++
++def get_mamba_prefill_checkpoint_alignment(vllm_config: VllmConfig) -> int | None:
++    """LCM of the Mamba layers' prefill checkpoint alignments.
++
++    None unless every Mamba layer declares one: the scheduler takes internal
++    checkpoints only when every Mamba group can export them.
++    """
++    alignment = 1
++    for layer in get_layers_from_vllm_config(
++        vllm_config,
++        MambaBase,  # type: ignore[type-abstract]
++    ).values():
++        layer_alignment = layer.get_prefill_checkpoint_alignment()
++        if layer_alignment is None:
++            return None
++        alignment = lcm(alignment, layer_alignment)
++    return alignment
+diff --git a/vllm/model_executor/layers/mamba/checkpoint.py b/vllm/model_executor/layers/mamba/checkpoint.py
+index 2f3122f87058e5b501405f01ca5de2d16c10176a..57635a7005e3f4f5f9d3021a6c75dd123130f72d 100644
+--- a/vllm/model_executor/layers/mamba/checkpoint.py
++++ b/vllm/model_executor/layers/mamba/checkpoint.py
+@@ -1,12 +1,12 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+-from abc import ABC, abstractmethod
+ from dataclasses import dataclass, replace
+ 
+ import torch
+ 
+ from vllm.config import VllmConfig
++from vllm.triton_utils import tl, triton
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.torch_utils import async_tensor_h2d
+ from vllm.v1.attention.backend import CommonAttentionMetadata
+@@ -71,9 +71,11 @@ def _gather_checkpoint_state_indices(
+ class MambaPrefillCheckpointMetadata:
+     checkpoint_offsets: torch.Tensor
+     state_indices: torch.Tensor
+-    # Host copy of ``checkpoint_offsets``, for backends that lay out the
+-    # checkpoint before any tensor exists (Mamba2's SSD chunk split).
++    # Host copies of ``checkpoint_offsets`` and of each row's query length, for
++    # backends that lay out the checkpoint before any tensor exists (Mamba2's
++    # SSD chunk split, FlashInfer GDN's checkpoint plan).
+     offsets: list[int] | None = None
++    query_lens: list[int] | None = None
+     # Gather indices into the block table, kept so that another KV cache group
+     # with the same spec can re-derive its own ``state_indices``.
+     request_rows: torch.Tensor | None = None
+@@ -150,20 +152,134 @@ class MambaPrefillCheckpointBuilder:
+                 m.block_table_tensor, request_rows_tensor, checkpoint_cols_tensor
+             ),
+             offsets=checkpoint_offsets,
++            query_lens=query_lens,
+             request_rows=request_rows_tensor,
+             block_cols=checkpoint_cols_tensor,
+         )
+ 
+ 
+-class MambaPrefillCheckpointExporter(ABC):
+-    """Export a mid-prefill checkpoint into backend-specific paged states."""
++@dataclass(frozen=True)
++class MambaPrefillCheckpointExporter:
++    """Store each checkpoint's pre-convolution window and recurrent state.
++
++    The recurrent states are rows of a buffer the prefill kernel emitted;
++    ``recurrent_rows`` picks each checkpoint row's state out of it, and by
++    default row ``i`` holds checkpoint ``i``'s.
++    """
++
++    state_len: int | None = None
+ 
+-    @abstractmethod
+     def export(
+         self,
+         checkpoint: MambaPrefillCheckpointMetadata,
+-        *args,
+-        **kwargs,
++        *,
++        raw_qkv: torch.Tensor,
++        conv_state: torch.Tensor,
++        recurrent_checkpoint: torch.Tensor,
++        recurrent_state: torch.Tensor,
++        cu_seqlens: torch.Tensor,
++        recurrent_rows: torch.Tensor | None = None,
+     ) -> None:
+-        """Write checkpoint state into the paged cache."""
+-        raise NotImplementedError
++        state_len = (
++            self.state_len if self.state_len is not None else conv_state.shape[-1]
++        )
++        width = raw_qkv.shape[-1]
++        recurrent_row_size = recurrent_checkpoint[0].numel()
++        block_size = 256
++        store_cache_checkpoints_kernel[
++            (
++                checkpoint.checkpoint_offsets.numel(),
++                triton.cdiv(max(width * state_len, recurrent_row_size), block_size),
++            )
++        ](
++            raw_qkv,
++            conv_state,
++            recurrent_checkpoint,
++            recurrent_state,
++            cu_seqlens,
++            checkpoint.checkpoint_offsets,
++            checkpoint.state_indices,
++            recurrent_rows if recurrent_rows is not None else checkpoint.state_indices,
++            raw_qkv.stride(0),
++            raw_qkv.stride(1),
++            conv_state.stride(0),
++            conv_state.stride(1),
++            conv_state.stride(2),
++            recurrent_checkpoint.stride(0),
++            recurrent_state.stride(0),
++            checkpoint.checkpoint_offsets.stride(0),
++            state_len,
++            width,
++            recurrent_row_size,
++            NULL_BLOCK_ID,
++            recurrent_rows is not None,
++            block_size,
++        )
++
++
++@triton.jit
++def store_cache_checkpoints_kernel(
++    x_ptr,
++    conv_state_ptr,
++    recurrent_checkpoint_ptr,
++    recurrent_state_ptr,
++    query_start_loc_ptr,
++    checkpoint_offsets_ptr,
++    checkpoint_state_indices_ptr,
++    recurrent_rows_ptr,
++    x_stride_0: tl.constexpr,
++    x_stride_1: tl.constexpr,
++    state_stride_0: tl.constexpr,
++    state_stride_1: tl.constexpr,
++    state_stride_2: tl.constexpr,
++    checkpoint_stride_0: tl.constexpr,
++    recurrent_state_stride_0: tl.constexpr,
++    checkpoint_offset_stride: tl.constexpr,
++    STATE_LEN: tl.constexpr,
++    WIDTH: tl.constexpr,
++    RECURRENT_ROW_SIZE: tl.constexpr,
++    NULL_STATE_IDX: tl.constexpr,
++    HAS_RECURRENT_ROWS: tl.constexpr,
++    BLOCK_SIZE: tl.constexpr,
++):
++    seq_idx = tl.program_id(0)
++    cols = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
++    state_idx = tl.load(checkpoint_state_indices_ptr + seq_idx).to(tl.int64)
++    checkpoint_offset = tl.load(
++        checkpoint_offsets_ptr + seq_idx * checkpoint_offset_stride
++    )
++    valid_checkpoint = (state_idx != NULL_STATE_IDX) & (checkpoint_offset > 0)
++    valid_conv = (
++        (cols < WIDTH * STATE_LEN) & valid_checkpoint & (checkpoint_offset >= STATE_LEN)
++    )
++    width_idx = cols // STATE_LEN
++    history_idx = cols % STATE_LEN
++    checkpoint_end = tl.load(query_start_loc_ptr + seq_idx) + checkpoint_offset
++    token_idx = checkpoint_end - STATE_LEN + history_idx
++    values = tl.load(
++        x_ptr + token_idx * x_stride_0 + width_idx * x_stride_1,
++        mask=valid_conv,
++    )
++    tl.store(
++        conv_state_ptr
++        + state_idx * state_stride_0
++        + width_idx * state_stride_1
++        + history_idx * state_stride_2,
++        values,
++        mask=valid_conv,
++    )
++
++    if HAS_RECURRENT_ROWS:
++        recurrent_row = tl.load(recurrent_rows_ptr + seq_idx).to(tl.int64)
++    else:
++        recurrent_row = seq_idx.to(tl.int64)
++    valid_recurrent = (cols < RECURRENT_ROW_SIZE) & valid_checkpoint
++    recurrent = tl.load(
++        recurrent_checkpoint_ptr + recurrent_row * checkpoint_stride_0 + cols,
++        mask=valid_recurrent,
++    )
++    tl.store(
++        recurrent_state_ptr + state_idx * recurrent_state_stride_0 + cols,
++        recurrent,
++        mask=valid_recurrent,
++    )
+diff --git a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+index 516ef132365b7a97cc9216e09e76b763f42e7bc3..0581145ba4e6234e5fac3a9cef46c1f5c5584846 100644
+--- a/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
++++ b/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py
+@@ -2,7 +2,11 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Inference-only Qwen3-Next/Qwen3.5 model."""
+ 
++import functools
++import itertools
++import math
+ import os
++from dataclasses import replace
+ from typing import Literal
+ 
+ import torch
+@@ -15,6 +19,7 @@ from vllm import envs
+ from vllm._aiter_ops import rocm_aiter_ops
+ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+ from vllm.config import (
++    CacheConfig,
+     VllmConfig,
+     get_current_vllm_config,
+ )
+@@ -30,6 +35,12 @@ from vllm.model_executor.layers.linear import (
+     MergedColumnParallelLinear,
+     RowParallelLinear,
+ )
++from vllm.model_executor.layers.mamba.abstract import (
++    get_mamba_prefill_checkpoint_alignment,
++)
++from vllm.model_executor.layers.mamba.checkpoint import (
++    MambaPrefillCheckpointExporter,
++)
+ from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
+ from vllm.model_executor.layers.mamba.mamba_mixer2 import mamba_v2_sharded_weight_loader
+ from vllm.model_executor.layers.mamba.mamba_utils import (
+@@ -59,13 +70,19 @@ from vllm.third_party.flash_linear_attention.ops import (
+ )
+ from vllm.third_party.flash_linear_attention.ops.chunk import l2norm_fwd
+ from vllm.third_party.flash_linear_attention.ops.utils import FLA_CHUNK_SIZE
++from vllm.utils.math_utils import cdiv
+ from vllm.utils.torch_utils import (
+     LayerNameType,
+     _encode_layer_name,
+     _resolve_layer_name,
+     direct_register_custom_op,
+ )
+-from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
++from vllm.v1.attention.backends.gdn_attn import (
++    FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
++    GDNAttentionMetadata,
++)
++from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
++from vllm.v1.worker.workspace import current_workspace_manager
+ 
+ # Optional ROCm AITER Triton kernels for the GDN decode path.
+ # Availability is checked centrally via rocm_aiter_ops; the actual function
+@@ -241,6 +258,10 @@ def fi_chunk_gated_delta_rule(
+     output_final_state: bool,
+     cu_seqlens: torch.Tensor | None = None,
+     use_qk_l2norm_in_kernel: bool = True,
++    state_checkpoints: torch.Tensor | None = None,
++    checkpoint_cu_starts: torch.Tensor | None = None,
++    checkpoint_every_n_tokens: int = 0,
++    use_cp: Literal["auto"] | bool = "auto",
+ ):
+     from flashinfer.gdn_prefill import (
+         chunk_gated_delta_rule as chunk_gated_delta_rule_fi,
+@@ -271,6 +292,10 @@ def fi_chunk_gated_delta_rule(
+         initial_state=fi_state,
+         output_final_state=output_final_state,
+         cu_seqlens=cu_seqlens,
++        state_checkpoints=state_checkpoints,
++        checkpoint_cu_starts=checkpoint_cu_starts,
++        checkpoint_every_n_tokens=checkpoint_every_n_tokens,
++        use_cp=use_cp,
+         backend="flashinfer",
+     )
+     # FlashInfer returns (output, state) when output_final_state=True,
+@@ -283,6 +308,20 @@ def fi_chunk_gated_delta_rule(
+         return result.unsqueeze(0), None
+ 
+ 
++def _checkpoint_grid(cache_config: CacheConfig) -> int:
++    """Token grid that FlashInfer GDN checkpoint offsets are kept on.
++
++    Prefix-cache boundaries, made multiples of FlashInfer's checkpoint
++    alignment; the platform already keeps blocks on it.
++    """
++    if cache_config.prefix_match_unit is not None:
++        return math.lcm(
++            cache_config.prefix_match_unit, FLASHINFER_GDN_CHECKPOINT_ALIGNMENT
++        )
++    assert cache_config.mamba_block_size is not None
++    return cache_config.mamba_block_size
++
++
+ @CustomOp.register("chunk_gated_delta_rule")
+ class ChunkGatedDeltaRule(CustomOp):
+     def __init__(self) -> None:
+@@ -452,10 +491,15 @@ class ChunkGatedDeltaRule(CustomOp):
+ 
+ @PluggableLayer.register("qwen_gated_delta_net_attention")
+ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+-    def get_state_shape(
+-        self,
+-    ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
++    def _uses_gdn_recoverssm(self) -> bool:
++        """One predicate for the replay state's shape, dtype and the attention
++        backend."""
++        from vllm.model_executor.layers.mamba.recoverssm_utils import uses_recoverssm
++
++        return uses_recoverssm(self.cache_config, self.num_spec)
++
++    def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
++        shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
+             self.tp_size,
+             self.num_k_heads,
+             self.num_v_heads,
+@@ -464,6 +508,32 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+             self.conv_kernel_size,
+             self.num_spec,
+         )
++        if self._uses_gdn_recoverssm():
++            # per-token replay record [HV, spec_query_len, V + K + 1] fp32
++            shapes = (
++                *shapes,
++                (
++                    self.num_v_heads // self.tp_size,
++                    self.num_spec + 1,
++                    self.head_v_dim + self.head_k_dim + 1,
++                ),
++            )
++        return shapes
++
++    def get_state_dtype(self) -> tuple[torch.dtype, ...]:
++        dtypes = super().get_state_dtype()
++        if self._uses_gdn_recoverssm():
++            dtypes = (*dtypes, torch.float32)
++        return dtypes
++
++    def get_attn_backend(self):
++        if self._uses_gdn_recoverssm():
++            from vllm.v1.attention.backends.gdn_recoverssm import (
++                GDNRecoverSSMAttentionBackend,
++            )
++
++            return GDNRecoverSSMAttentionBackend
++        return super().get_attn_backend()
+ 
+     def __init__(
+         self,
+@@ -591,6 +661,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         self.chunk_gated_delta_rule = ChunkGatedDeltaRule()
+         self.gdn_prefill_backend = self.chunk_gated_delta_rule.gdn_prefill_backend
+         self._prefill_kernels_warmed_up = False
++        # FlashInfer's prefill emits mid-prefill states, so an align-mode
++        # checkpoint needs no split prefill.
++        self._checkpoint_alignment: int | None = None
++        if (
++            vllm_config.cache_config.mamba_cache_mode == "align"
++            and self.gdn_prefill_backend == "flashinfer"
++        ):
++            self._checkpoint_alignment = FLASHINFER_GDN_CHECKPOINT_ALIGNMENT
++            self._vllm_config = vllm_config
++            self._max_num_batched_tokens = (
++                vllm_config.scheduler_config.max_num_batched_tokens
++            )
++            self._checkpoint_exporter = MambaPrefillCheckpointExporter(
++                state_len=self.conv_kernel_size - 1
++            )
+         self.enable_packed_recurrent_decode = (
+             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
+         )
+@@ -616,6 +701,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         self.enable_fused_gdn_spec_decode = (
+             self.gdn_decode_kernel == "cuda" and self.speculative_config is not None
+         )
++        # RecoverSSM verify replaces the per-draft snapshot path (Triton decode
++        # only)
++        self.use_gdn_recoverssm = self._uses_gdn_recoverssm()
++        if self.use_gdn_recoverssm:
++            self.gdn_decode_kernel = "triton"
++            self.enable_fused_gdn_spec_decode = False
++            self.enable_packed_recurrent_decode = False
++            logger.info_once(
++                "GDN RecoverSSM speculative verify active (spec_query_len %d)",
++                self.num_spec + 1,
++            )
+         if self.speculative_config is not None:
+             logger.info_once("GDN spec decode kernel: %s", self.gdn_decode_kernel)
+ 
+@@ -624,10 +720,50 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+             raise ValueError(f"Duplicate layer name: {prefix}")
+         compilation_config.static_forward_context[prefix] = self
+ 
++    def get_prefill_checkpoint_alignment(self) -> int | None:
++        return self._checkpoint_alignment
++
++    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
++        spec = super().get_kv_cache_spec(vllm_config)
++        if not self._exports_checkpoints or not isinstance(spec, MambaSpec):
++            return spec
++        # FlashInfer emits states at one stride for the whole batch, the gcd of
++        # the offsets; keeping every offset on the prefix-cache grid keeps that
++        # stride a multiple of the grid, which bounds the states emitted.
++        return replace(
++            spec,
++            num_prefill_checkpoint_blocks=1,
++            prefill_checkpoint_alignment=_checkpoint_grid(vllm_config.cache_config),
++        )
++
++    @functools.cached_property
++    def _exports_checkpoints(self) -> bool:
++        # Known only once every layer is built: a Mamba layer that cannot
++        # checkpoint (e.g. Qwen4Exp's PLE short conv) keeps the scheduler
++        # splitting the prefill instead.
++        return (
++            self._checkpoint_alignment is not None
++            and get_mamba_prefill_checkpoint_alignment(self._vllm_config) is not None
++        )
++
++    @functools.cached_property
++    def _checkpoint_buffer_spec(self) -> tuple[tuple[int, ...], torch.dtype]:
++        # Offsets on the grid emit at most one state per grid step of a batch.
++        # Read lazily: the block size is final only after the model is built.
++        return (
++            (
++                cdiv(self._max_num_batched_tokens, _checkpoint_grid(self.cache_config)),
++                self.num_v_heads // self.tp_size,
++                self.head_v_dim,
++                self.head_k_dim,
++            ),
++            torch.float32,
++        )
++
+     def _fused_gdn_decode_unsupported_reason(
+         self, vllm_config: VllmConfig
+     ) -> str | None:
+-        conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()
++        conv_state_dtype, recurrent_state_dtype = self.get_state_dtype()[:2]
+         if (
+             self.gqa_interleaved_layout
+             or self.head_k_dim != 128
+@@ -887,6 +1023,25 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+ 
+         return mixed_qkv_out, z_out, b_out, a_out
+ 
++    def _recoverssm_verify_qkv(self, mixed_qkv):
++        """Q/K/V for the RecoverSSM verify.
++
++        The verify kernel reads token-strided heads, so for a 2-D [tokens, q|k|v] conv
++        output with a contiguous last dimension it gets views instead of copies. Any
++        other layout falls back to the contiguous copies of rearrange_mixed_qkv().
++        Returns (query, key, value, is_view)."""
++        if mixed_qkv.ndim != 2 or mixed_qkv.stride(-1) != 1:
++            return (*self.rearrange_mixed_qkv(mixed_qkv), False)
++        q_dim = self.key_dim // self.tp_size
++        v_dim = self.value_dim // self.tp_size
++        num_tokens = mixed_qkv.shape[0]
++        query = mixed_qkv[:, :q_dim].view(1, num_tokens, -1, self.head_k_dim)
++        key = mixed_qkv[:, q_dim : 2 * q_dim].view(1, num_tokens, -1, self.head_k_dim)
++        value = mixed_qkv[:, 2 * q_dim : 2 * q_dim + v_dim].view(
++            1, num_tokens, -1, self.head_v_dim
++        )
++        return query, key, value, True
++
+     def rearrange_mixed_qkv(self, mixed_qkv):
+         """Split packed qkv into contiguous (1, seq, heads, dim) tensors.
+ 
+@@ -1167,12 +1322,15 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         if self._prefill_kernels_warmed_up:
+             return
+         self._prefill_kernels_warmed_up = True
++        if self._exports_checkpoints:
++            # Size the workspace while profiling; it is locked afterwards.
++            current_workspace_manager().get_simultaneous(self._checkpoint_buffer_spec)
+ 
+         device = qkv_or_qkvz.device
+         dtype = qkv_or_qkvz.dtype
+         num_k_heads = self.num_k_heads // self.tp_size
+         num_v_heads = self.num_v_heads // self.tp_size
+-        _, state_dtype = self.get_state_dtype()
++        state_dtype = self.get_state_dtype()[1]  # 3 dtypes with the replay record
+ 
+         # All kernels use BT = chunk_size, so a single pass with T = chunk_size
+         # is sufficient to populate every autotuner cache. Mirror the real
+@@ -1242,6 +1400,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                 use_qk_l2norm_in_kernel=False,
+                 aiter_prefill_metadata=aiter_prefill_metadata,
+             )
++            if self.gdn_prefill_backend == "flashinfer":
++                self._warmup_flashinfer_prefill_variants(q, k, v, g, beta, state)
+         except Exception:
+             logger.warning(
+                 "GDN prefill kernel warmup (T=%d) failed for "
+@@ -1276,6 +1436,50 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+ 
+         torch.accelerator.empty_cache()
+ 
++    def _warmup_flashinfer_prefill_variants(
++        self,
++        q: torch.Tensor,
++        k: torch.Tensor,
++        v: torch.Tensor,
++        g: torch.Tensor,
++        beta: torch.Tensor,
++        state: torch.Tensor,
++    ) -> None:
++        """Compile every FlashInfer GDN prefill kernel a batch can dispatch to.
++
++        FlashInfer builds separate kernels for its context-parallel route (few
++        sequences) and its regular route, each with and without checkpoint
++        output. A single sequence under ``use_cp="auto"`` takes the CP route
++        wherever the heuristic can pick it; ``use_cp=False`` forces the other.
++        """
++        checkpoint_buffers: list[torch.Tensor | None] = [None]
++        if self._exports_checkpoints:
++            (state_checkpoints,) = current_workspace_manager().get_simultaneous(
++                self._checkpoint_buffer_spec
++            )
++            checkpoint_buffers.append(state_checkpoints[:1])
++        cu_seqlens = torch.tensor([0, q.shape[1]], device=q.device, dtype=torch.int32)
++        checkpoint_cu_starts = torch.tensor([0, 1], device=q.device)
++        for use_cp, state_checkpoints in itertools.product(
++            ("auto", False), checkpoint_buffers
++        ):
++            has_checkpoint = state_checkpoints is not None
++            fi_chunk_gated_delta_rule(
++                q=q,
++                k=k,
++                v=v,
++                g=g,
++                beta=beta,
++                initial_state=state,
++                output_final_state=True,
++                cu_seqlens=cu_seqlens,
++                use_qk_l2norm_in_kernel=False,
++                use_cp=use_cp,
++                state_checkpoints=state_checkpoints,
++                checkpoint_cu_starts=checkpoint_cu_starts if has_checkpoint else None,
++                checkpoint_every_n_tokens=q.shape[1] if has_checkpoint else 0,
++            )
++
+     def _forward_core_rocm(
+         self,
+         qkvz: torch.Tensor,
+@@ -1438,11 +1642,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                 ],
+                 num_accepted_tokens=num_accepted_tokens,
+                 query_start_loc=spec_query_start_loc,
+-                max_query_len=spec_state_indices_tensor.size(-1),
++                max_query_len=(
++                    self.num_spec + 1
++                    if getattr(self, "use_gdn_recoverssm", False)
++                    else spec_state_indices_tensor.size(-1)
++                ),
+                 validate_data=False,
+             )
+ 
+         # 1.2: Process the remaining part
++        conv_input_non_spec = mixed_qkv_non_spec
+         if attn_metadata.num_prefills > 0:
+             assert mixed_qkv_non_spec is not None
+             mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
+@@ -1475,7 +1684,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         else:
+             mixed_qkv_non_spec = None
+ 
+-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
++        if (
++            spec_sequence_masks is not None
++            and mixed_qkv_spec is not None
++            and getattr(self, "use_gdn_recoverssm", False)
++        ):
++            query_spec, key_spec, value_spec, verify_views = (
++                self._recoverssm_verify_qkv(mixed_qkv_spec)
++            )
++        else:
++            verify_views = False
++            query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
+ 
+         # Split mixed non-spec-decode+prefill to process independently
+         split_non_spec = (
+@@ -1538,7 +1757,44 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+         # 2. Recurrent attention
+ 
+         # 2.1: Process the multi-query part
+-        if spec_sequence_masks is not None:
++        if spec_sequence_masks is not None and getattr(
++            self, "use_gdn_recoverssm", False
++        ):
++            # verify the window off the checkpoint; the commit after sampling
++            # writes the state once
++            from vllm.model_executor.layers.mamba.gdn.recoverssm_gdn import (
++                gdn_recoverssm_verify,
++            )
++
++            _n = attn_metadata.num_spec_decodes
++            assert spec_query_start_loc is not None
++            assert spec_state_indices_tensor is not None
++            core_attn_out_spec = gdn_recoverssm_verify(
++                self.A_log,
++                a_spec,
++                b_spec,
++                self.dt_bias,
++                query_spec,
++                key_spec,
++                value_spec,
++                checkpoint_state=ssm_state,
++                replay_cache=self_kv_cache[2],
++                commit_log=getattr(self, "_rtx_gdn_log", None) if _n >= 8 else None,
++                query_start_loc=spec_query_start_loc[: _n + 1],
++                state_indices=spec_state_indices_tensor[:_n, 0],
++                spec_query_len=self.num_spec + 1,
++                use_qk_l2norm_in_kernel=True,
++                # spec-only batch: write straight into the layer output
++                out=(
++                    core_attn_out[:num_actual_tokens].unsqueeze(0)
++                    if verify_views
++                    and mixed_qkv_non_spec is None
++                    and query_spec.shape[1] == num_actual_tokens
++                    else None
++                ),
++            )
++            last_recurrent_state = None
++        elif spec_sequence_masks is not None:
+             core_attn_out_spec, last_recurrent_state = (
+                 fused_sigmoid_gating_delta_rule_update(
+                     A_log=self.A_log,
+@@ -1598,23 +1854,59 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+             assert prefill_has_initial_state is not None
+             initial_state = ssm_state[prefill_state_indices]
+             initial_state[~prefill_has_initial_state, ...] = 0
+-            (
+-                core_attn_out_non_spec,
+-                last_recurrent_state,
+-            ) = self.chunk_gated_delta_rule(
+-                q=query_non_spec,
+-                k=key_non_spec,
+-                v=value_non_spec,
+-                g=g_non_spec,
+-                beta=beta_non_spec,
+-                initial_state=initial_state,
+-                output_final_state=True,
+-                cu_seqlens=attn_metadata.prefill_query_start_loc,
+-                chunk_indices=attn_metadata.chunk_indices,
+-                chunk_offsets=attn_metadata.chunk_offsets,
+-                use_qk_l2norm_in_kernel=False,
+-                aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
+-            )
++            plan = attn_metadata.flashinfer_checkpoint_plan
++            if plan is None:
++                (
++                    core_attn_out_non_spec,
++                    last_recurrent_state,
++                ) = self.chunk_gated_delta_rule(
++                    q=query_non_spec,
++                    k=key_non_spec,
++                    v=value_non_spec,
++                    g=g_non_spec,
++                    beta=beta_non_spec,
++                    initial_state=initial_state,
++                    output_final_state=True,
++                    cu_seqlens=attn_metadata.prefill_query_start_loc,
++                    chunk_indices=attn_metadata.chunk_indices,
++                    chunk_offsets=attn_metadata.chunk_offsets,
++                    use_qk_l2norm_in_kernel=False,
++                    aiter_prefill_metadata=attn_metadata.aiter_prefill_metadata,
++                )
++            else:
++                # Only FlashInfer's prefill emits checkpoints.
++                (state_checkpoints,) = current_workspace_manager().get_simultaneous(
++                    self._checkpoint_buffer_spec
++                )
++                state_checkpoints = state_checkpoints[: plan.num_checkpoints]
++                (
++                    core_attn_out_non_spec,
++                    last_recurrent_state,
++                ) = fi_chunk_gated_delta_rule(
++                    q=query_non_spec,
++                    k=key_non_spec,
++                    v=value_non_spec,
++                    g=g_non_spec,
++                    beta=beta_non_spec,
++                    initial_state=initial_state,
++                    output_final_state=True,
++                    cu_seqlens=attn_metadata.prefill_query_start_loc,
++                    use_qk_l2norm_in_kernel=False,
++                    state_checkpoints=state_checkpoints,
++                    checkpoint_cu_starts=plan.cu_starts,
++                    checkpoint_every_n_tokens=plan.every_n_tokens,
++                )
++                assert attn_metadata.checkpoint is not None
++                assert non_spec_query_start_loc is not None
++                self._checkpoint_exporter.export(
++                    attn_metadata.checkpoint,
++                    raw_qkv=conv_input_non_spec,
++                    conv_state=conv_state,
++                    recurrent_checkpoint=state_checkpoints,
++                    recurrent_state=ssm_state,
++                    cu_seqlens=non_spec_query_start_loc,
++                    recurrent_rows=plan.rows,
++                )
+             # Init cache
+             ssm_state[prefill_state_indices] = last_recurrent_state.to(ssm_state.dtype)
+ 
+@@ -1654,7 +1946,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
+                 0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
+             )
+         elif spec_sequence_masks is not None:
+-            core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
++            if core_attn_out_spec.data_ptr() != core_attn_out.data_ptr():
++                core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
+         else:
+             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
+ 
+diff --git a/vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py b/vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5f09e9ebe080b2bb6ccde1dd2bd133c02c2672bf
+--- /dev/null
++++ b/vllm/model_executor/layers/mamba/gdn/recoverssm_gdn.py
+@@ -0,0 +1,793 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""RecoverSSM for Gated DeltaNet (Qwen-style GDN): speculative verify from one
++checkpoint without per-draft state snapshots, and accepted-state recovery after
++sampling.
++
++GDN port of the Kimi-K3 KDA RecoverSSM path
++(vllm/models/kimi_k3/nvidia/ops/recoverssm.py). Differences from KDA: the gate is a
++scalar per value head (g = -exp(A_log) * softplus(a + dt_bias)), q/k heads are grouped
++over value heads (HV // H), and q/k are L2-normalised inside the kernel when requested.
++The verify step caches, per token, the delta-rule correction c_t = beta_t * (v_t - S'_t
++k_t) (V floats), the normalised key (K floats) and the decay exp(g_t) (1 float) in one
++fp32 "replay" record. Recovery folds the accepted prefix: S_n = exp(sum_t g_t) S_0 +
++sum_t exp(sum_{s>t} g_s) c_t k_t^T and writes the checkpoint once (plus the
++block-boundary state in align mode)."""
++
++from collections.abc import Sequence
++from dataclasses import dataclass
++from typing import Any
++
++import torch
++
++from vllm.model_executor.layers.mamba.ops.recoverssm import (
++    compact_conv_state_kernel,
++    prepare_commit_plan_kernel,
++)
++from vllm.model_executor.layers.mamba.recoverssm_utils import (
++    recoverssm_ptr_table,
++    recoverssm_require,
++)
++from vllm.triton_utils import tl, triton
++from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
++
++
++def _require(cond: bool, msg: str) -> None:
++    recoverssm_require(cond, msg, "GDN RecoverSSM")
++
++
++@triton.jit
++def _gdn_recoverssm_verify_kernel(
++    q_ptr,
++    k_ptr,
++    v_ptr,
++    a_ptr,
++    b_ptr,
++    A_log_ptr,
++    dt_bias_ptr,
++    state_ptr,
++    replay_ptr,
++    out_ptr,
++    query_start_loc_ptr,
++    state_indices_ptr,
++    log_metadata_ptr,
++    log_records_ptr,
++    scale,
++    softplus_beta,
++    softplus_threshold,
++    null_block_id,
++    stride_q_token,
++    stride_k_token,
++    stride_v_token,
++    stride_a_token,
++    stride_b_token,
++    stride_state_block,
++    stride_state_head,
++    stride_state_v,
++    stride_state_k,
++    stride_replay_block,
++    stride_replay_head,
++    stride_replay_pos,
++    stride_replay_dim,
++    log_row_stride,
++    log_head_stride,
++    log_position_stride,
++    stride_out_token,
++    stride_qsl,
++    stride_si,
++    H: tl.constexpr,
++    HV: tl.constexpr,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BK: tl.constexpr,
++    BV: tl.constexpr,
++    SPEC_QUERY_LEN: tl.constexpr,
++    USE_QK_L2NORM: tl.constexpr,
++    HAS_COMMIT_LOG: tl.constexpr,
++):
++    pid_v = tl.program_id(0)
++    pid_b = tl.program_id(1)
++    pid_hv = tl.program_id(2)
++    pid_h = pid_hv // (HV // H)
++    bos = tl.load(query_start_loc_ptr + pid_b * stride_qsl).to(tl.int64)
++    eos = tl.load(query_start_loc_ptr + (pid_b + 1) * stride_qsl).to(tl.int64)
++    query_len = eos - bos
++    state_idx = tl.load(state_indices_ptr + pid_b * stride_si).to(tl.int64)
++    offs_k = tl.arange(0, BK)
++    offs_v = pid_v * BV + tl.arange(0, BV)
++    mask_k = offs_k < K
++    mask_v = offs_v < V
++    mask_state = mask_v[:, None] & mask_k[None, :]
++    if state_idx <= null_block_id:
++        for t in tl.static_range(SPEC_QUERY_LEN):
++            tl.store(
++                out_ptr + (bos + t) * stride_out_token + pid_hv * V + offs_v,
++                tl.zeros([BV], dtype=tl.float32),
++                mask=(t < query_len) & mask_v,
++            )
++        return
++    state = tl.load(
++        state_ptr
++        + state_idx * stride_state_block
++        + pid_hv * stride_state_head
++        + offs_v[:, None] * stride_state_v
++        + offs_k[None, :] * stride_state_k,
++        mask=mask_state,
++        other=0.0,
++    ).to(tl.float32)
++    if HAS_COMMIT_LOG:
++        metadata = tl.load(log_metadata_ptr + state_idx)
++        count = metadata & 255
++        if count > 0:
++            # Each CTA owns a disjoint V tile. The accepted corrections live in
++            # separate storage from the replay output this verify is about to write.
++            row = (metadata >> 8) & 65535
++            records = log_records_ptr + row * log_row_stride + pid_hv * log_head_stride
++            for pos in range(count):
++                record = records + pos * log_position_stride
++                corr = tl.load(record + offs_v, mask=mask_v, other=0.0)
++                key = tl.load(record + V + offs_k, mask=mask_k, other=0.0)
++                decay = tl.load(record + V + K)
++                state = tl.fma(corr[:, None], key[None, :], state * decay)
++            if (metadata & (1 << 24)) != 0:
++                checkpoint = state_ptr + state_idx * stride_state_block + pid_hv * stride_state_head
++                tl.store(checkpoint + offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k,
++                         state, mask=mask_state)
++    neg_A = -tl.exp(tl.load(A_log_ptr + pid_hv).to(tl.float32))
++    dt_bias = tl.load(dt_bias_ptr + pid_hv).to(tl.float32)
++    rec_base = (
++        replay_ptr + state_idx * stride_replay_block + pid_hv * stride_replay_head
++    )
++    for t in tl.static_range(SPEC_QUERY_LEN):
++        # Each program serves one request. A shorter window has no remaining
++        # output or replay entries to write after its last real token.
++        if t >= query_len:
++            return
++        valid = t < query_len
++        tok = bos + t
++        q = tl.load(
++            q_ptr + tok * stride_q_token + pid_h * K + offs_k,
++            mask=valid & mask_k,
++            other=0.0,
++        ).to(tl.float32)
++        k = tl.load(
++            k_ptr + tok * stride_k_token + pid_h * K + offs_k,
++            mask=valid & mask_k,
++            other=0.0,
++        ).to(tl.float32)
++        v = tl.load(
++            v_ptr + tok * stride_v_token + pid_hv * V + offs_v,
++            mask=valid & mask_v,
++            other=0.0,
++        ).to(tl.float32)
++        x = (
++            tl.load(a_ptr + tok * stride_a_token + pid_hv, mask=valid, other=0.0).to(
++                tl.float32
++            )
++            + dt_bias
++        )
++        sp = tl.where(
++            softplus_beta * x <= softplus_threshold,
++            (1 / softplus_beta) * tl.log(1 + tl.exp(softplus_beta * x)),
++            x,
++        )
++        g = neg_A * sp
++        beta = tl.sigmoid(
++            tl.load(b_ptr + tok * stride_b_token + pid_hv, mask=valid, other=0.0).to(
++                tl.float32
++            )
++        )
++        if USE_QK_L2NORM:
++            q = q * tl.rsqrt(tl.sum(q * q) + 1e-6)
++            k = k * tl.rsqrt(tl.sum(k * k) + 1e-6)
++        q = q * scale
++        decay = tl.exp(g)
++        new_state = state * decay
++        corr = (v - tl.sum(new_state * k[None, :], 1)) * beta
++        new_state = new_state + corr[:, None] * k[None, :]
++        state = tl.where(valid, new_state, state)
++        o = tl.sum(state * q[None, :], 1)
++        tl.store(
++            out_ptr + tok * stride_out_token + pid_hv * V + offs_v,
++            o.to(out_ptr.dtype.element_ty),
++            mask=valid & mask_v,
++        )
++        rec = rec_base + t * stride_replay_pos
++        tl.store(rec + offs_v * stride_replay_dim, corr, mask=valid & mask_v)
++        if pid_v == 0:
++            tl.store(rec + (V + offs_k) * stride_replay_dim, k, mask=valid & mask_k)
++            # the decay as multiplied here, so the commit replays this exact float
++            tl.store(rec + (V + K) * stride_replay_dim, decay, mask=valid)
++
++
++def gdn_recoverssm_verify(
++    A_log: torch.Tensor,
++    a: torch.Tensor,
++    b: torch.Tensor,
++    dt_bias: torch.Tensor,
++    q: torch.Tensor,
++    k: torch.Tensor,
++    v: torch.Tensor,
++    *,
++    checkpoint_state: torch.Tensor,
++    replay_cache: torch.Tensor,
++    query_start_loc: torch.Tensor,
++    state_indices: torch.Tensor,
++    spec_query_len: int,
++    commit_log: tuple[torch.Tensor, torch.Tensor] | None = None,
++    scale: float | None = None,
++    softplus_beta: float = 1.0,
++    softplus_threshold: float = 20.0,
++    use_qk_l2norm_in_kernel: bool = True,
++    out: torch.Tensor | None = None,
++) -> torch.Tensor:
++    """Verify a GDN speculative window against its checkpoint without modifying the
++    checkpoint. q, k: [1, T, H, K]; v: [1, T, HV, V]; a, b: [T, HV] (or [1, T, HV]);
++    checkpoint_state: [blocks, HV, V, K]; replay_cache: [blocks, HV, spec_query_len, V +
++    K + 1] fp32. Returns out [1, T, HV, V]."""
++    _require(
++        q.ndim == 4 and q.shape[0] == 1, "q must have shape [1, tokens, heads, dim]"
++    )
++    _, total, H, K = q.shape
++    _require(k.shape == q.shape, "q and k shapes differ")
++    _require(
++        v.ndim == 4 and tuple(v.shape[:2]) == (1, total),
++        "v must have shape [1, tokens, value heads, dim]",
++    )
++    HV, V = v.shape[-2], v.shape[-1]
++    _require(
++        H > 0 and HV >= H and HV % H == 0,
++        "value heads must be a positive multiple of the q/k heads",
++    )
++    _require(
++        a.numel() == total * HV and b.numel() == total * HV,
++        "gate or beta shape is incompatible",
++    )
++    a2 = a.reshape(total, HV)
++    b2 = b.reshape(total, HV)
++    _require(
++        a2.stride(1) == 1 and b2.stride(1) == 1,
++        "gate and beta heads must be contiguous",
++    )
++    _require(
++        tuple(A_log.shape) == (HV,) and tuple(dt_bias.shape) == (HV,),
++        "A_log or dt_bias shape is incompatible",
++    )
++    _require(
++        all(t_.stride(-1) == 1 and t_.stride(-2) == K for t_ in (q, k)),
++        "q and k heads must be contiguous",
++    )
++    _require(v.stride(-1) == 1 and v.stride(-2) == V, "v heads must be contiguous")
++    _require(checkpoint_state.ndim == 4, "checkpoint must be four-dimensional")
++    nb = checkpoint_state.shape[0]
++    _require(
++        tuple(checkpoint_state.shape[1:]) == (HV, V, K),
++        "checkpoint shape is incompatible",
++    )
++    _rec = (nb, HV, spec_query_len, V + K + 1)
++    _require(tuple(replay_cache.shape) == _rec, f"replay buffer needs shape {_rec}")
++    _require(replay_cache.dtype == torch.float32, "replay buffer must use float32")
++    _require(state_indices.ndim == 1, "state indices must be one-dimensional")
++    _require(
++        query_start_loc.ndim == 1
++        and query_start_loc.shape[0] == state_indices.shape[0] + 1,
++        "query metadata is incompatible",
++    )
++    _require(
++        total <= state_indices.shape[0] * spec_query_len,
++        "speculative decode input exceeds its activation capacity",
++    )
++    _dev = q.device
++    _require(
++        all(
++            t_.device == _dev
++            for t_ in (
++                k,
++                v,
++                a,
++                b,
++                A_log,
++                dt_bias,
++                checkpoint_state,
++                replay_cache,
++                query_start_loc,
++                state_indices,
++            )
++            if t_ is not None
++        )
++        and (out is None or out.device == _dev),
++        "inputs must be on the same device",
++    )
++    if scale is None:
++        scale = K**-0.5
++    if out is None:
++        out = torch.empty(1, total, HV, V, dtype=v.dtype, device=v.device)
++    _require(
++        tuple(out.shape) == (1, total, HV, V) and out.stride()[2:] == (V, 1),
++        "output shape or layout is incompatible",
++    )
++    batch = state_indices.shape[0]
++    if total == 0 or batch == 0:
++        return out
++    BK = triton.next_power_of_2(K)
++    BV = min(triton.next_power_of_2(V), 32)
++    grid = (triton.cdiv(V, BV), batch, HV)
++    if commit_log is None:
++        log_metadata = log_records = None
++        log_strides = (0, 0, 0)
++    else:
++        log_metadata, log_records = commit_log
++        _require(checkpoint_state.dtype == torch.float32 and log_records.dtype == torch.float32
++                 and log_metadata.dtype == torch.int32 and log_metadata.shape == (nb,)
++                 and log_records.ndim == 4 and tuple(log_records.shape[1:]) == (HV, 2 * spec_query_len, V + K + 1)
++                 and log_records.stride(-1) == 1 and log_records.device == log_metadata.device == _dev,
++                 "incompatible GDN accepted-state log")
++        log_strides = log_records.stride()[:3]
++    _gdn_recoverssm_verify_kernel[grid](
++        q,
++        k,
++        v,
++        a2,
++        b2,
++        A_log,
++        dt_bias,
++        checkpoint_state,
++        replay_cache,
++        out,
++        query_start_loc,
++        state_indices,
++        log_metadata,
++        log_records,
++        scale,
++        softplus_beta,
++        softplus_threshold,
++        NULL_BLOCK_ID,
++        q.stride(1),
++        k.stride(1),
++        v.stride(1),
++        a2.stride(0),
++        b2.stride(0),
++        checkpoint_state.stride(0),
++        checkpoint_state.stride(1),
++        checkpoint_state.stride(2),
++        checkpoint_state.stride(3),
++        replay_cache.stride(0),
++        replay_cache.stride(1),
++        replay_cache.stride(2),
++        replay_cache.stride(3),
++        *log_strides,
++        out.stride(1),
++        query_start_loc.stride(0),
++        state_indices.stride(0),
++        H=H,
++        HV=HV,
++        K=K,
++        V=V,
++        BK=BK,
++        BV=BV,
++        SPEC_QUERY_LEN=spec_query_len,
++        USE_QK_L2NORM=use_qk_l2norm_in_kernel,
++        HAS_COMMIT_LOG=commit_log is not None,
++        num_warps=4,
++        num_stages=2,
++    )
++    return out
++
++
++@triton.jit
++def _fold_gdn_commit_rows(h, rec_base, n, offs_v, offs_k, mask_v, mask_k,
++                          stride_replay_pos, stride_replay_dim, V: tl.constexpr, K: tl.constexpr):
++    for t in range(n):
++        rec = rec_base + t * stride_replay_pos
++        c = tl.load(rec + offs_v * stride_replay_dim, mask=mask_v, other=0.0)
++        kk = tl.load(rec + (V + offs_k) * stride_replay_dim, mask=mask_k, other=0.0)
++        decay = tl.load(rec + (V + K) * stride_replay_dim)
++        h = tl.fma(c[:, None], kk[None, :], h * decay)
++    return h
++
++
++@triton.jit
++def _commit_gdn_state_kernel(
++    state_ref_ptr,
++    state_base_addrs_ptr,
++    state_block_strides_ptr,
++    replay_ref_ptr,
++    replay_base_addrs_ptr,
++    replay_block_strides_ptr,
++    state_indices_ptr,
++    commit_lens_ptr,
++    final_state_indices_ptr,
++    boundary_state_indices_ptr,
++    boundary_recovery_lens_ptr,
++    null_block_id,
++    stride_state_head,
++    stride_state_v,
++    stride_state_k,
++    stride_replay_head,
++    stride_replay_pos,
++    stride_replay_dim,
++    stride_si,
++    K: tl.constexpr,
++    V: tl.constexpr,
++    BK: tl.constexpr,
++    BV: tl.constexpr,
++    NUM_HEADS: tl.constexpr,
++    BOUNDARY: tl.constexpr,
++    SINGLE_REQUEST: tl.constexpr = False,
++):
++    # Every program runs one fold and keeps one tile live. In align mode the
++    # block-boundary state (the window's first boundary_len tokens) is folded by a
++    # second launch (BOUNDARY): a crossing window's boundary state goes into its
++    # source block, which the first launch's final-state fold must still read.
++    pid_v = tl.program_id(0)
++    pid_b = tl.program_id(1)
++    pid_lh = tl.program_id(2)
++    pid_l = pid_lh // NUM_HEADS
++    pid_h = pid_lh % NUM_HEADS
++    src = tl.load(state_indices_ptr + pid_b * stride_si).to(tl.int64)
++    if src <= null_block_id:
++        return
++    n = tl.load(commit_lens_ptr + pid_b)
++    if n == 0:
++        return
++    final_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
++    if final_idx <= null_block_id:
++        return
++    dst_idx = final_idx
++    if BOUNDARY:
++        dst_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
++        # A window ending exactly on the boundary keeps its final state in that
++        # block: the first launch already wrote it (and may have overwritten src).
++        if dst_idx <= null_block_id or dst_idx == final_idx:
++            return
++        n = tl.load(boundary_recovery_lens_ptr + pid_b)
++    state_ptr = tl.load(state_base_addrs_ptr + pid_l).to(
++        tl.pointer_type(state_ref_ptr.dtype.element_ty)
++    )
++    sbs = tl.load(state_block_strides_ptr + pid_l)
++    replay_ptr = tl.load(replay_base_addrs_ptr + pid_l).to(
++        tl.pointer_type(replay_ref_ptr.dtype.element_ty)
++    )
++    rbs = tl.load(replay_block_strides_ptr + pid_l)
++    rec_base = replay_ptr + src * rbs + pid_h * stride_replay_head
++    offs_k = tl.arange(0, BK)
++    offs_v = pid_v * BV + tl.arange(0, BV)
++    mask_k = offs_k < K
++    mask_v = offs_v < V
++    mask_state = mask_v[:, None] & mask_k[None, :]
++    sp = offs_v[:, None] * stride_state_v + offs_k[None, :] * stride_state_k
++    s0 = tl.load(
++        state_ptr + src * sbs + pid_h * stride_state_head + sp,
++        mask=mask_state,
++        other=0.0,
++    ).to(tl.float32)
++    # Forward over the accepted tokens with the verify step's own update, so the committed
++    # state is the per-token state bit for bit (the decay and corr stored are the floats
++    # the verify kernel used).
++    h = _fold_gdn_commit_rows(s0, rec_base, n, offs_v, offs_k, mask_v, mask_k,
++                              stride_replay_pos, stride_replay_dim, V, K)
++    final_tile = h.to(state_ref_ptr.dtype.element_ty)
++    tl.store(
++        state_ptr + dst_idx * sbs + pid_h * stride_state_head + sp,
++        final_tile,
++        mask=mask_state,
++    )
++    if SINGLE_REQUEST:
++        # No other request can read or write this program's (layer, head, V) tile.
++        # The original boundary launch read the source *after* all final stores.
++        # If the final store aliased the source, include its dtype round-trip.
++        boundary_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
++        if boundary_idx > null_block_id and boundary_idx != dst_idx:
++            boundary_n = tl.load(boundary_recovery_lens_ptr + pid_b)
++            boundary_start = tl.where(src == dst_idx, final_tile.to(tl.float32), s0)
++            boundary = _fold_gdn_commit_rows(boundary_start, rec_base, boundary_n, offs_v, offs_k,
++                                             mask_v, mask_k, stride_replay_pos, stride_replay_dim, V, K)
++            tl.store(state_ptr + boundary_idx * sbs + pid_h * stride_state_head + sp,
++                     boundary.to(state_ref_ptr.dtype.element_ty), mask=mask_state)
++
++
++@dataclass
++class GDNRecoverSSMCommitContext:
++    conv_states: tuple[torch.Tensor, ...]
++    conv_state_base_addrs: torch.Tensor
++    conv_state_block_strides: torch.Tensor
++    conv_state_dim_strides: torch.Tensor
++    conv_state_token_strides: torch.Tensor
++    conv_history_len: int
++    checkpoints: tuple[torch.Tensor, ...]
++    state_base_addrs: torch.Tensor
++    state_block_strides: torch.Tensor
++    replays: tuple[torch.Tensor, ...]
++    replay_base_addrs: torch.Tensor
++    replay_block_strides: torch.Tensor
++    commit_lens: torch.Tensor
++    final_state_indices: torch.Tensor
++    boundary_state_indices: torch.Tensor
++    boundary_recovery_lens: torch.Tensor
++    spec_query_len: int
++    single_request_commit: bool = False
++    replay_group: tuple | None = None
++
++    @classmethod
++    def from_tensors(
++        cls,
++        conv_states: Sequence[torch.Tensor],
++        checkpoints: Sequence[torch.Tensor],
++        replays: Sequence[torch.Tensor],
++        *,
++        spec_query_len: int,
++        max_num_reqs: int,
++        conv_dim_first: bool = True,
++    ) -> "GDNRecoverSSMCommitContext":
++        _require(len(checkpoints) > 0, "commit requires at least one layer")
++        _require(
++            len(conv_states) == len(checkpoints) == len(replays),
++            "conv, state and replay lists differ",
++        )
++        if not conv_dim_first:
++            conv_states = [s.transpose(-1, -2) for s in conv_states]
++        ref = checkpoints[0]
++        _require(ref.ndim == 4, "checkpoint must be four-dimensional")
++        nb, HV, V, K = ref.shape
++        _dev = ref.device
++        for s in checkpoints:
++            _require(
++                s.shape == ref.shape
++                and s.dtype == ref.dtype
++                and s.stride()[1:] == ref.stride()[1:]
++                and s.device == _dev,
++                "layers need matching checkpoints",
++            )
++        _rec = (nb, HV, spec_query_len, V + K + 1)
++        for r in replays:
++            _require(
++                tuple(r.shape) == _rec
++                and r.dtype == torch.float32
++                and r.stride()[1:] == replays[0].stride()[1:]
++                and r.device == _dev,
++                f"layers need matching float32 replay buffers of shape {_rec}",
++            )
++        conv_ref = conv_states[0]
++        _require(
++            conv_ref.ndim == 3 and conv_ref.shape[0] == nb,
++            "conv state must be [blocks, dim, window] with the checkpoint's "
++            "block count",
++        )
++        for c in conv_states:
++            _require(
++                c.shape == conv_ref.shape
++                and c.dtype == conv_ref.dtype
++                and c.stride()[1:] == conv_ref.stride()[1:]
++                and c.device == _dev,
++                "layers need matching conv states",
++            )
++        conv_dim, conv_len = conv_ref.shape[1:]
++        hist = conv_len - spec_query_len + 1
++        _require(hist > 0, "conv state is shorter than its window")
++        dev = ref.device
++        addr = lambda ts: recoverssm_ptr_table(ts, dev)
++        bstr = lambda ts: torch.tensor(
++            [t.stride(0) for t in ts], dtype=torch.int64, device=dev
++        )
++        z = lambda: torch.empty(max_num_reqs, dtype=torch.int32, device=dev)
++        return cls(
++            tuple(conv_states),
++            addr(conv_states),
++            bstr(conv_states),
++            torch.tensor(
++                [s.stride(1) for s in conv_states], dtype=torch.int64, device=dev
++            ),
++            torch.tensor(
++                [s.stride(2) for s in conv_states], dtype=torch.int64, device=dev
++            ),
++            hist,
++            tuple(checkpoints),
++            addr(checkpoints),
++            bstr(checkpoints),
++            tuple(replays),
++            addr(replays),
++            bstr(replays),
++            z(),
++            z(),
++            z(),
++            z(),
++            spec_query_len,
++        )
++
++    @classmethod
++    def create(
++        cls, layers: Sequence[Any], *, spec_query_len: int, max_num_reqs: int
++    ) -> "GDNRecoverSSMCommitContext":
++        from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
++
++        if any(len(layer.kv_cache) != 3 for layer in layers):
++            raise ValueError("GDN RecoverSSM pages must contain conv, state and replay")
++        return cls.from_tensors(
++            [layer.kv_cache[0] for layer in layers],
++            [layer.kv_cache[1] for layer in layers],
++            [layer.kv_cache[2] for layer in layers],
++            spec_query_len=spec_query_len,
++            max_num_reqs=max_num_reqs,
++            conv_dim_first=is_conv_state_dim_first(),
++        )
++
++    def commit(
++        self,
++        num_accepted_tokens: torch.Tensor,
++        state_indices: torch.Tensor,
++        query_start_loc: torch.Tensor,
++        request_indices: torch.Tensor | None = None,
++        block_table: torch.Tensor | None = None,
++        num_computed_tokens: torch.Tensor | None = None,
++        mamba_block_size: int | None = None,
++        commit_conv: bool = True,
++        max_seq_len: int | None = None,
++    ) -> None:
++        """Fold accepted GDN and convolution inputs into every layer's checkpoint."""
++        batch = state_indices.shape[0]
++        if batch == 0:
++            return
++        _require(state_indices.ndim == 1, "state indices must be one-dimensional")
++        _require(
++            batch <= self.commit_lens.shape[0], "commit batch exceeds its plan capacity"
++        )
++        _require(
++            query_start_loc.ndim == 1 and query_start_loc.shape[0] == batch + 1,
++            "commit metadata is incompatible",
++        )
++        _require(
++            request_indices is None or request_indices.shape[0] >= batch,
++            "request mapping is too short",
++        )
++        _require(
++            num_accepted_tokens.ndim == 1
++            and (request_indices is not None or num_accepted_tokens.shape[0] >= batch),
++            "accepted-token counts are too short",
++        )
++        _align = (block_table, num_computed_tokens, mamba_block_size)
++        _require(
++            all(x is None for x in _align) or all(x is not None for x in _align),
++            "align metadata is incomplete",
++        )
++        _require(
++            mamba_block_size is None or mamba_block_size >= self.spec_query_len,
++            "align block size must cover one speculative window",
++        )
++        _require(
++            block_table is None or block_table.ndim == 2,
++            "block table must be two-dimensional",
++        )
++        _dev = self.checkpoints[0].device
++        _require(
++            all(
++                t_ is None or t_.device == _dev
++                for t_ in (
++                    num_accepted_tokens,
++                    state_indices,
++                    query_start_loc,
++                    request_indices,
++                    block_table,
++                    num_computed_tokens,
++                )
++            ),
++            "commit inputs must be on the same device",
++        )
++        bt_stride = (0, 0) if block_table is None else block_table.stride()
++        prepare_commit_plan_kernel[(batch,)](
++            num_accepted_tokens,
++            request_indices,
++            state_indices,
++            query_start_loc,
++            block_table,
++            num_computed_tokens,
++            self.commit_lens,
++            self.final_state_indices,
++            self.boundary_state_indices,
++            self.boundary_recovery_lens,
++            NULL_BLOCK_ID,
++            mamba_block_size or 1,
++            block_table.shape[1] if block_table is not None else 1,
++            num_accepted_tokens.stride(0),
++            request_indices.stride(0) if request_indices is not None else 0,
++            state_indices.stride(0),
++            query_start_loc.stride(0),
++            bt_stride[0],
++            bt_stride[1],
++            0 if num_computed_tokens is None else num_computed_tokens.stride(0),
++            SPEC_QUERY_LEN=self.spec_query_len,
++            num_warps=1,
++        )
++        num_layers = len(self.checkpoints)
++        if commit_conv:
++            conv_ref = self.conv_states[0]
++            conv_dim = conv_ref.shape[1]
++            compact_conv_state_kernel[(triton.cdiv(conv_dim, 256), batch, num_layers)](
++                conv_ref,
++                self.conv_state_base_addrs,
++                self.conv_state_block_strides,
++                self.conv_state_dim_strides,
++                self.conv_state_token_strides,
++                state_indices,
++                self.commit_lens,
++                self.final_state_indices,
++                self.boundary_state_indices,
++                self.boundary_recovery_lens,
++                NULL_BLOCK_ID,
++                conv_dim,
++                self.conv_history_len,
++                state_indices.stride(0),
++                BLOCK_D=256,
++                BLOCK_HISTORY=triton.next_power_of_2(self.conv_history_len),
++                ALIGN_MODE=block_table is not None,
++                num_warps=4,
++            )
++        ref = self.checkpoints[0]
++        _, HV, V, K = ref.shape
++        BK = triton.next_power_of_2(K)
++        # 16-row tiles: the commit streams each state once, and smaller tiles
++        # keep more of them in flight (about 13% more bandwidth than 32 on H200).
++        BV = min(triton.next_power_of_2(V), 16)
++        rr = self.replays[0]
++        align = block_table is not None
++        args = (
++            ref,
++            self.state_base_addrs,
++            self.state_block_strides,
++            rr,
++            self.replay_base_addrs,
++            self.replay_block_strides,
++            state_indices,
++            self.commit_lens,
++            self.final_state_indices,
++            self.boundary_state_indices,
++            self.boundary_recovery_lens,
++            NULL_BLOCK_ID,
++            ref.stride(1),
++            ref.stride(2),
++            ref.stride(3),
++            rr.stride(1),
++            rr.stride(2),
++            rr.stride(3),
++            state_indices.stride(0),
++        )
++        grid = (triton.cdiv(V, BV), batch, num_layers * HV)
++        # Final states first: a boundary state can land in the window's source
++        # slot, which the final-state fold reads (stream order separates them).
++        single = self.single_request_commit and batch == 1 and align
++        # The host sequence bound includes every scheduled draft. At or before
++        # the first page end, a second, distinct boundary page cannot exist.
++        first_page = (
++            single and max_seq_len is not None and 0 < max_seq_len <= mamba_block_size
++        )
++        # At longer contexts either implementation is exact. Prefer the fused
++        # kernel only when a full window ending at the CPU bound would cross a
++        # page. An optimistic async bound changes only this performance choice.
++        crossing_window = (
++            single
++            and max_seq_len is not None
++            and max_seq_len > mamba_block_size
++            and 0 < max_seq_len % mamba_block_size < self.spec_query_len
++        )
++        if self.replay_group is not None:
++            group, pipeline = self.replay_group
++            if pipeline.eligible and align and max_seq_len is not None and max_seq_len + self.spec_query_len < mamba_block_size:
++                # Eagerly commit rows sharing a page or writing a distinct destination.
++                args = (*args[:7], group.stage(state_indices), *args[8:])
++            elif group.phase:
++                group.flush()
++        for boundary in (False, True) if align and not (first_page or crossing_window) else (False,):
++            _commit_gdn_state_kernel[grid](
++                *args,
++                K=K,
++                V=V,
++                BK=BK,
++                BV=BV,
++                NUM_HEADS=HV,
++                BOUNDARY=boundary,
++                SINGLE_REQUEST=crossing_window,
++                num_warps=4,
++                num_stages=2,
++            )
++
++
++__all__ = ["GDNRecoverSSMCommitContext", "gdn_recoverssm_verify"]
+diff --git a/vllm/model_executor/layers/mamba/kda_checkpoint.py b/vllm/model_executor/layers/mamba/kda_checkpoint.py
+index 20741623d105247fe30b30d7601b7f505770cb3d..35acf936d9541e754bda3cb1912d7c37f5ecb8a8 100644
+--- a/vllm/model_executor/layers/mamba/kda_checkpoint.py
++++ b/vllm/model_executor/layers/mamba/kda_checkpoint.py
+@@ -1,130 +1,14 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+-from dataclasses import dataclass
+-
+-import torch
+-
+ from vllm.model_executor.layers.mamba.checkpoint import (
+     MambaPrefillCheckpointExporter,
+-    MambaPrefillCheckpointMetadata,
+ )
+-from vllm.triton_utils import tl, triton
+-from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+ 
+ 
+ def kda_prefill_checkpoint_alignment(backend: str) -> int | None:
+     return 16 if backend == "flashkda" else None
+ 
+ 
+-@dataclass(frozen=True)
+ class FlashKDAPrefillCheckpointExporter(MambaPrefillCheckpointExporter):
+     """Store FlashKDA recurrent and convolution checkpoint states."""
+-
+-    state_len: int | None = None
+-
+-    def export(
+-        self,
+-        checkpoint: MambaPrefillCheckpointMetadata,
+-        *,
+-        raw_qkv: torch.Tensor,
+-        conv_state: torch.Tensor,
+-        recurrent_checkpoint: torch.Tensor,
+-        recurrent_state: torch.Tensor,
+-        cu_seqlens: torch.Tensor,
+-    ) -> None:
+-        state_len = (
+-            self.state_len if self.state_len is not None else conv_state.shape[-1]
+-        )
+-        width = raw_qkv.shape[-1]
+-        recurrent_row_size = recurrent_checkpoint[0].numel()
+-        block_size = 256
+-        store_cache_checkpoints_kernel[
+-            (
+-                checkpoint.checkpoint_offsets.numel(),
+-                triton.cdiv(max(width * state_len, recurrent_row_size), block_size),
+-            )
+-        ](
+-            raw_qkv,
+-            conv_state,
+-            recurrent_checkpoint,
+-            recurrent_state,
+-            cu_seqlens,
+-            checkpoint.checkpoint_offsets,
+-            checkpoint.state_indices,
+-            raw_qkv.stride(0),
+-            raw_qkv.stride(1),
+-            conv_state.stride(0),
+-            conv_state.stride(1),
+-            conv_state.stride(2),
+-            recurrent_checkpoint.stride(0),
+-            recurrent_state.stride(0),
+-            checkpoint.checkpoint_offsets.stride(0),
+-            state_len,
+-            width,
+-            recurrent_row_size,
+-            NULL_BLOCK_ID,
+-            block_size,
+-        )
+-
+-
+-@triton.jit
+-def store_cache_checkpoints_kernel(
+-    x_ptr,
+-    conv_state_ptr,
+-    recurrent_checkpoint_ptr,
+-    recurrent_state_ptr,
+-    query_start_loc_ptr,
+-    checkpoint_offsets_ptr,
+-    checkpoint_state_indices_ptr,
+-    x_stride_0: tl.constexpr,
+-    x_stride_1: tl.constexpr,
+-    state_stride_0: tl.constexpr,
+-    state_stride_1: tl.constexpr,
+-    state_stride_2: tl.constexpr,
+-    checkpoint_stride_0: tl.constexpr,
+-    recurrent_state_stride_0: tl.constexpr,
+-    checkpoint_offset_stride: tl.constexpr,
+-    STATE_LEN: tl.constexpr,
+-    WIDTH: tl.constexpr,
+-    RECURRENT_ROW_SIZE: tl.constexpr,
+-    NULL_STATE_IDX: tl.constexpr,
+-    BLOCK_SIZE: tl.constexpr,
+-):
+-    seq_idx = tl.program_id(0)
+-    cols = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+-    state_idx = tl.load(checkpoint_state_indices_ptr + seq_idx).to(tl.int64)
+-    checkpoint_offset = tl.load(
+-        checkpoint_offsets_ptr + seq_idx * checkpoint_offset_stride
+-    )
+-    valid_checkpoint = (state_idx != NULL_STATE_IDX) & (checkpoint_offset > 0)
+-    valid_conv = (
+-        (cols < WIDTH * STATE_LEN) & valid_checkpoint & (checkpoint_offset >= STATE_LEN)
+-    )
+-    width_idx = cols // STATE_LEN
+-    history_idx = cols % STATE_LEN
+-    checkpoint_end = tl.load(query_start_loc_ptr + seq_idx) + checkpoint_offset
+-    token_idx = checkpoint_end - STATE_LEN + history_idx
+-    values = tl.load(
+-        x_ptr + token_idx * x_stride_0 + width_idx * x_stride_1,
+-        mask=valid_conv,
+-    )
+-    tl.store(
+-        conv_state_ptr
+-        + state_idx * state_stride_0
+-        + width_idx * state_stride_1
+-        + history_idx * state_stride_2,
+-        values,
+-        mask=valid_conv,
+-    )
+-
+-    valid_recurrent = (cols < RECURRENT_ROW_SIZE) & valid_checkpoint
+-    recurrent = tl.load(
+-        recurrent_checkpoint_ptr + seq_idx * checkpoint_stride_0 + cols,
+-        mask=valid_recurrent,
+-    )
+-    tl.store(
+-        recurrent_state_ptr + state_idx * recurrent_state_stride_0 + cols,
+-        recurrent,
+-        mask=valid_recurrent,
+-    )
+diff --git a/vllm/model_executor/layers/mamba/ops/recoverssm.py b/vllm/model_executor/layers/mamba/ops/recoverssm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9379688fcb7b996e8a8670a191cc238446133002
+--- /dev/null
++++ b/vllm/model_executor/layers/mamba/ops/recoverssm.py
+@@ -0,0 +1,200 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Model-independent RecoverSSM Triton kernels shared by every recurrent-state
++implementation.
++
++RecoverSSM verifies a speculative window from a read-only checkpoint and, after
++sampling, commits the accepted prefix once. The per-model parts (the KDA and GDN verify
++kernels and their state reconstruction) live with their models; the kernels they share
++are here:
++
++- ``prepare_commit_plan_kernel``: per request, the commit length and the destination
++  state blocks (final and, in align mode, the block-boundary block) from the accepted
++  counts and the block table;
++- ``compact_conv_state_kernel``: moves the accepted suffix of an extended short-conv
++  window to the front of the destination block (and writes the boundary window in align
++  mode)."""
++
++from vllm.triton_utils import tl, triton
++
++
++@triton.heuristics(
++    {
++        "HAS_REQUEST_INDICES": lambda args: args["request_indices_ptr"] is not None,
++        "ALIGN_MODE": lambda args: args["block_table_ptr"] is not None,
++    }
++)
++@triton.jit
++def prepare_commit_plan_kernel(
++    num_accepted_ptr,
++    request_indices_ptr,
++    state_indices_ptr,
++    query_start_loc_ptr,
++    block_table_ptr,
++    num_computed_ptr,
++    commit_lens_ptr,
++    final_state_indices_ptr,
++    boundary_state_indices_ptr,
++    boundary_recovery_lens_ptr,
++    null_block_id,
++    mamba_block_size,
++    block_table_width,
++    stride_num_accepted,
++    stride_request_indices,
++    stride_state_indices,
++    stride_query_start_loc,
++    stride_block_table_row,
++    stride_block_table_col,
++    stride_num_computed,
++    SPEC_QUERY_LEN: tl.constexpr,
++    HAS_REQUEST_INDICES: tl.constexpr,
++    ALIGN_MODE: tl.constexpr,
++):
++    spec_idx = tl.program_id(0)
++    source_state_idx = tl.load(state_indices_ptr + spec_idx * stride_state_indices).to(
++        tl.int64
++    )
++    request_idx = spec_idx
++    if HAS_REQUEST_INDICES:
++        request_idx = tl.load(
++            request_indices_ptr + spec_idx * stride_request_indices
++        ).to(tl.int64)
++    num_accepted = tl.load(num_accepted_ptr + request_idx * stride_num_accepted).to(
++        tl.int32
++    )
++    bos = tl.load(query_start_loc_ptr + spec_idx * stride_query_start_loc).to(tl.int64)
++    eos = tl.load(query_start_loc_ptr + (spec_idx + 1) * stride_query_start_loc).to(
++        tl.int64
++    )
++    query_len = (eos - bos).to(tl.int32)
++    commit_len = tl.minimum(tl.maximum(num_accepted, 0), query_len)
++    commit_len = tl.minimum(commit_len, SPEC_QUERY_LEN)
++
++    final_state_idx = source_state_idx
++    boundary_state_idx = null_block_id
++    boundary_recovery_len = 0
++    if ALIGN_MODE:
++        num_computed = tl.load(num_computed_ptr + request_idx * stride_num_computed).to(
++            tl.int32
++        )
++        final_num_computed = num_computed + commit_len
++        # The committed state belongs to the block holding the last committed
++        # token. A window ending exactly on a boundary stays in that block; the
++        # next block may still be unallocated.
++        final_state_col = tl.minimum(
++            tl.maximum(final_num_computed - 1, 0) // mamba_block_size,
++            block_table_width - 1,
++        )
++        final_state_idx = tl.load(
++            block_table_ptr
++            + request_idx * stride_block_table_row
++            + final_state_col * stride_block_table_col
++        ).to(tl.int64)
++        next_boundary = (num_computed // mamba_block_size + 1) * mamba_block_size
++        crosses_boundary = final_num_computed >= next_boundary
++        boundary_recovery_len = next_boundary - num_computed
++        boundary_state_idx = tl.load(
++            block_table_ptr
++            + request_idx * stride_block_table_row
++            + (next_boundary // mamba_block_size - 1) * stride_block_table_col,
++            mask=crosses_boundary,
++            other=null_block_id,
++        ).to(tl.int64)
++    valid = (source_state_idx > null_block_id) & (commit_len > 0)
++    tl.store(commit_lens_ptr + spec_idx, tl.where(valid, commit_len, 0))
++    tl.store(
++        final_state_indices_ptr + spec_idx,
++        tl.where(valid, final_state_idx, null_block_id),
++    )
++    tl.store(
++        boundary_state_indices_ptr + spec_idx,
++        tl.where(valid, boundary_state_idx, null_block_id),
++    )
++    tl.store(
++        boundary_recovery_lens_ptr + spec_idx,
++        tl.where(valid, boundary_recovery_len, 0),
++    )
++
++
++@triton.jit
++def compact_conv_state_kernel(
++    conv_state_ref_ptr,
++    conv_state_base_addrs_ptr,
++    conv_state_block_strides_ptr,
++    conv_state_dim_strides_ptr,
++    conv_state_token_strides_ptr,
++    state_indices_ptr,
++    commit_lens_ptr,
++    final_state_indices_ptr,
++    boundary_state_indices_ptr,
++    boundary_recovery_lens_ptr,
++    null_block_id,
++    conv_dim,
++    conv_history_len,
++    stride_state_indices,
++    BLOCK_D: tl.constexpr,
++    BLOCK_HISTORY: tl.constexpr,
++    ALIGN_MODE: tl.constexpr,
++):
++    pid_d = tl.program_id(0)
++    pid_b = tl.program_id(1)
++    pid_l = tl.program_id(2)
++    source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(
++        tl.int64
++    )
++    if source_state_idx <= null_block_id:
++        return
++
++    commit_len = tl.load(commit_lens_ptr + pid_b)
++    if commit_len == 0:
++        return
++    final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
++    boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
++    boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
++
++    if final_state_idx <= null_block_id:
++        return
++
++    base_addr = tl.load(conv_state_base_addrs_ptr + pid_l)
++    block_stride = tl.load(conv_state_block_strides_ptr + pid_l)
++    dim_stride = tl.load(conv_state_dim_strides_ptr + pid_l)
++    token_stride = tl.load(conv_state_token_strides_ptr + pid_l)
++    conv_state_ptr = base_addr.to(tl.pointer_type(conv_state_ref_ptr.dtype.element_ty))
++    source_ptr = conv_state_ptr + source_state_idx * block_stride
++    final_ptr = conv_state_ptr + final_state_idx * block_stride
++
++    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
++    offs_h = tl.arange(0, BLOCK_HISTORY)
++    mask = (offs_d[:, None] < conv_dim) & (offs_h[None, :] < conv_history_len)
++    final_values = tl.load(
++        source_ptr
++        + offs_d[:, None] * dim_stride
++        + (commit_len - 1 + offs_h[None, :]) * token_stride,
++        mask=mask,
++    )
++    if ALIGN_MODE:
++        boundary_values = tl.load(
++            source_ptr
++            + offs_d[:, None] * dim_stride
++            + (boundary_recovery_len - 1 + offs_h[None, :]) * token_stride,
++            mask=mask & (boundary_state_idx > null_block_id),
++        )
++        boundary_ptr = conv_state_ptr + boundary_state_idx * block_stride
++        tl.store(
++            boundary_ptr
++            + offs_d[:, None] * dim_stride
++            + offs_h[None, :] * token_stride,
++            boundary_values,
++            mask=mask & (boundary_state_idx > null_block_id),
++        )
++    tl.store(
++        final_ptr + offs_d[:, None] * dim_stride + offs_h[None, :] * token_stride,
++        final_values,
++        mask=mask,
++    )
++
++
++__all__ = [
++    "compact_conv_state_kernel",
++    "prepare_commit_plan_kernel",
++]
+diff --git a/vllm/model_executor/layers/mamba/recoverssm_utils.py b/vllm/model_executor/layers/mamba/recoverssm_utils.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd41eca205fc6828ade502ade636cdf36b7a4fc9
+--- /dev/null
++++ b/vllm/model_executor/layers/mamba/recoverssm_utils.py
+@@ -0,0 +1,37 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Model-independent RecoverSSM Python helpers: the activation predicate shared by
++layers, models and backends, and argument validation that raises ``ValueError``
++before any raw-pointer kernel launch."""
++
++import torch
++
++
++def recoverssm_require(cond: bool, msg: str, component: str = "RecoverSSM") -> None:
++    if not cond:
++        raise ValueError(f"{component}: {msg}")
++
++
++def uses_recoverssm(cache_config, num_speculative_tokens: int) -> bool:
++    """True when this model instance runs RecoverSSM for its recurrent states.
++
++    VllmConfig sets ``cache_config.use_recoverssm`` for every model whose recurrent
++    states support it (Kimi-K3 KDA, Qwen GDN/PLE). Without speculative tokens there is
++    nothing to recover, so the stock path runs."""
++    return (
++        bool(getattr(cache_config, "use_recoverssm", False))
++        and num_speculative_tokens > 0
++    )
++
++
++def recoverssm_ptr_table(tensors, device) -> torch.Tensor:
++    """int64 table of the tensors' data pointers, keeping each uint64 bit pattern.
++
++    Device pointers with the top bit set (XPU) overflow a plain int64 conversion;
++    the kernels only cast the value back to a pointer."""
++    ptrs = [t.data_ptr() for t in tensors]
++    ptrs = [p if p < (1 << 63) else p - (1 << 64) for p in ptrs]
++    return torch.tensor(ptrs, dtype=torch.int64, device=device)
++
++
++__all__ = ["recoverssm_ptr_table", "recoverssm_require", "uses_recoverssm"]
+diff --git a/vllm/models/kimi_k3/nvidia/kda.py b/vllm/models/kimi_k3/nvidia/kda.py
+index 26fe7cb5b4575a10d6b05e1edfdc06f5b589a33c..9e542bdcb110d76223b758ef7993a48789dcf32e 100644
+--- a/vllm/models/kimi_k3/nvidia/kda.py
++++ b/vllm/models/kimi_k3/nvidia/kda.py
+@@ -555,7 +555,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
+             self.cache_config.mamba_cache_dtype,
+             self.cache_config.mamba_ssm_cache_dtype,
+         )
+-        if self.cache_config.use_kda_recoverssm:
++        if self.cache_config.use_recoverssm:
+             return MambaStateDtypeCalculator.append_kda_recoverssm_record(
+                 base_dtypes, self.model_config.dtype
+             )
+@@ -571,7 +571,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
+             conv_kernel_size=self.conv_size,
+             num_spec=self.num_spec,
+         )
+-        if self.cache_config.use_kda_recoverssm:
++        if self.cache_config.use_recoverssm:
+             return MambaStateShapeCalculator.append_kda_recoverssm_record(
+                 base_shapes,
+                 self.num_heads,
+@@ -590,7 +590,7 @@ class KimiK3DeltaAttention(GatedDeltaNetAttention):
+         run_gemm_rs_ar: bool = False,
+     ) -> None:
+         super().__init__(config, vllm_config, prefix)
+-        self.use_recoverssm = self.cache_config.use_kda_recoverssm
++        self.use_recoverssm = self.cache_config.use_recoverssm
+         if self.cache_config.use_replayssm and not self.use_recoverssm:
+             raise ValueError(
+                 "Kimi-K3 supports --use-replayssm only with speculative decoding"
+diff --git a/vllm/models/kimi_k3/nvidia/kda_metadata.py b/vllm/models/kimi_k3/nvidia/kda_metadata.py
+index 58c74e625818a902e83e6f859cdaa214e6efccfc..6eb7dfd05e1d11cedbef440f289e13a961f4e641 100644
+--- a/vllm/models/kimi_k3/nvidia/kda_metadata.py
++++ b/vllm/models/kimi_k3/nvidia/kda_metadata.py
+@@ -319,7 +319,7 @@ class KimiK3KDAMetadataBuilder(GDNAttentionMetadataBuilder):
+             isinstance(additional_config, dict)
+             and additional_config.get("kda_prefill_backend") == "flashinfer"
+         )
+-        self.use_recoverssm = vllm_config.cache_config.use_kda_recoverssm
++        self.use_recoverssm = vllm_config.cache_config.use_recoverssm
+         self.spec_state_slots = 1 if self.use_recoverssm else self.num_spec + 1
+         self.recoverssm_num_accepted_tokens: torch.Tensor | None = None
+         self.recoverssm_context: KDARecoverSSMCommitContext | None = None
+diff --git a/vllm/models/kimi_k3/nvidia/model.py b/vllm/models/kimi_k3/nvidia/model.py
+index eb2ac88aa4365ffa1446a2268293eaf3640d14cc..ced005d87c1fc8e2cf066f9c0ad574913f9f0075 100644
+--- a/vllm/models/kimi_k3/nvidia/model.py
++++ b/vllm/models/kimi_k3/nvidia/model.py
+@@ -1645,7 +1645,7 @@ class KimiLinearForCausalLM(
+             vllm_config.cache_config.mamba_cache_dtype,
+             vllm_config.cache_config.mamba_ssm_cache_dtype,
+         )
+-        if vllm_config.cache_config.use_kda_recoverssm:
++        if vllm_config.cache_config.use_recoverssm:
+             dtypes = MambaStateDtypeCalculator.append_kda_recoverssm_record(
+                 dtypes, vllm_config.model_config.dtype
+             )
+@@ -1670,7 +1670,7 @@ class KimiLinearForCausalLM(
+             conv_kernel_size=hf_config.linear_attn_config["short_conv_kernel_size"],
+             num_spec=num_spec,
+         )
+-        if vllm_config.cache_config.use_kda_recoverssm:
++        if vllm_config.cache_config.use_recoverssm:
+             return MambaStateShapeCalculator.append_kda_recoverssm_record(
+                 shapes,
+                 hf_config.linear_attn_config["num_heads"],
+diff --git a/vllm/models/kimi_k3/nvidia/ops/recoverssm.py b/vllm/models/kimi_k3/nvidia/ops/recoverssm.py
+index 7eda21f1a5ab8853f618655544eed4bbaf6365ee..bca9e52f1a73e78989b2dcb80a68386d93e8c59c 100644
+--- a/vllm/models/kimi_k3/nvidia/ops/recoverssm.py
++++ b/vllm/models/kimi_k3/nvidia/ops/recoverssm.py
+@@ -9,6 +9,12 @@ from typing import Any
+ import torch
+ 
+ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
++from vllm.model_executor.layers.mamba.ops.recoverssm import (
++    compact_conv_state_kernel as _compact_conv_state_kernel,
++)
++from vllm.model_executor.layers.mamba.ops.recoverssm import (
++    prepare_commit_plan_kernel as _prepare_commit_plan_kernel,
++)
+ from vllm.triton_utils import tl, triton
+ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+ 
+@@ -223,179 +229,6 @@ def _kda_recoverssm_verify_kernel(
+             )
+ 
+ 
+-@triton.heuristics(
+-    {
+-        "HAS_REQUEST_INDICES": lambda args: args["request_indices_ptr"] is not None,
+-        "ALIGN_MODE": lambda args: args["block_table_ptr"] is not None,
+-    }
+-)
+-@triton.jit
+-def _prepare_commit_plan_kernel(
+-    num_accepted_ptr,
+-    request_indices_ptr,
+-    state_indices_ptr,
+-    query_start_loc_ptr,
+-    block_table_ptr,
+-    num_computed_ptr,
+-    commit_lens_ptr,
+-    final_state_indices_ptr,
+-    boundary_state_indices_ptr,
+-    boundary_recovery_lens_ptr,
+-    null_block_id,
+-    mamba_block_size,
+-    block_table_width,
+-    stride_num_accepted,
+-    stride_request_indices,
+-    stride_state_indices,
+-    stride_query_start_loc,
+-    stride_block_table_row,
+-    stride_block_table_col,
+-    stride_num_computed,
+-    SPEC_QUERY_LEN: tl.constexpr,
+-    HAS_REQUEST_INDICES: tl.constexpr,
+-    ALIGN_MODE: tl.constexpr,
+-):
+-    spec_idx = tl.program_id(0)
+-    source_state_idx = tl.load(state_indices_ptr + spec_idx * stride_state_indices).to(
+-        tl.int64
+-    )
+-    request_idx = spec_idx
+-    if HAS_REQUEST_INDICES:
+-        request_idx = tl.load(
+-            request_indices_ptr + spec_idx * stride_request_indices
+-        ).to(tl.int64)
+-    num_accepted = tl.load(num_accepted_ptr + request_idx * stride_num_accepted).to(
+-        tl.int32
+-    )
+-    bos = tl.load(query_start_loc_ptr + spec_idx * stride_query_start_loc).to(tl.int64)
+-    eos = tl.load(query_start_loc_ptr + (spec_idx + 1) * stride_query_start_loc).to(
+-        tl.int64
+-    )
+-    query_len = (eos - bos).to(tl.int32)
+-    commit_len = tl.minimum(tl.maximum(num_accepted, 0), query_len)
+-    commit_len = tl.minimum(commit_len, SPEC_QUERY_LEN)
+-
+-    final_state_idx = source_state_idx
+-    boundary_state_idx = null_block_id
+-    boundary_recovery_len = 0
+-    if ALIGN_MODE:
+-        num_computed = tl.load(num_computed_ptr + request_idx * stride_num_computed).to(
+-            tl.int32
+-        )
+-        final_num_computed = num_computed + commit_len
+-        final_state_col = tl.minimum(
+-            tl.maximum(final_num_computed - 1, 0) // mamba_block_size,
+-            block_table_width - 1,
+-        )
+-        final_state_idx = tl.load(
+-            block_table_ptr
+-            + request_idx * stride_block_table_row
+-            + final_state_col * stride_block_table_col
+-        ).to(tl.int64)
+-        next_boundary = (num_computed // mamba_block_size + 1) * mamba_block_size
+-        crosses_boundary = final_num_computed >= next_boundary
+-        boundary_recovery_len = next_boundary - num_computed
+-        boundary_state_idx = tl.load(
+-            block_table_ptr
+-            + request_idx * stride_block_table_row
+-            + (next_boundary // mamba_block_size - 1) * stride_block_table_col,
+-            mask=crosses_boundary,
+-            other=null_block_id,
+-        ).to(tl.int64)
+-    valid = (source_state_idx > null_block_id) & (commit_len > 0)
+-    tl.store(commit_lens_ptr + spec_idx, tl.where(valid, commit_len, 0))
+-    tl.store(
+-        final_state_indices_ptr + spec_idx,
+-        tl.where(valid, final_state_idx, null_block_id),
+-    )
+-    tl.store(
+-        boundary_state_indices_ptr + spec_idx,
+-        tl.where(valid, boundary_state_idx, null_block_id),
+-    )
+-    tl.store(
+-        boundary_recovery_lens_ptr + spec_idx,
+-        tl.where(valid, boundary_recovery_len, 0),
+-    )
+-
+-
+-@triton.jit
+-def _compact_conv_state_kernel(
+-    conv_state_ref_ptr,
+-    conv_state_base_addrs_ptr,
+-    conv_state_block_strides_ptr,
+-    conv_state_dim_strides_ptr,
+-    conv_state_token_strides_ptr,
+-    state_indices_ptr,
+-    commit_lens_ptr,
+-    final_state_indices_ptr,
+-    boundary_state_indices_ptr,
+-    boundary_recovery_lens_ptr,
+-    null_block_id,
+-    conv_dim,
+-    conv_history_len,
+-    stride_state_indices,
+-    BLOCK_D: tl.constexpr,
+-    BLOCK_HISTORY: tl.constexpr,
+-    ALIGN_MODE: tl.constexpr,
+-):
+-    pid_d = tl.program_id(0)
+-    pid_b = tl.program_id(1)
+-    pid_l = tl.program_id(2)
+-    source_state_idx = tl.load(state_indices_ptr + pid_b * stride_state_indices).to(
+-        tl.int64
+-    )
+-    if source_state_idx <= null_block_id:
+-        return
+-
+-    commit_len = tl.load(commit_lens_ptr + pid_b)
+-    if commit_len == 0:
+-        return
+-    final_state_idx = tl.load(final_state_indices_ptr + pid_b).to(tl.int64)
+-    boundary_state_idx = tl.load(boundary_state_indices_ptr + pid_b).to(tl.int64)
+-    boundary_recovery_len = tl.load(boundary_recovery_lens_ptr + pid_b)
+-
+-    if final_state_idx <= null_block_id:
+-        return
+-
+-    base_addr = tl.load(conv_state_base_addrs_ptr + pid_l)
+-    block_stride = tl.load(conv_state_block_strides_ptr + pid_l)
+-    dim_stride = tl.load(conv_state_dim_strides_ptr + pid_l)
+-    token_stride = tl.load(conv_state_token_strides_ptr + pid_l)
+-    conv_state_ptr = base_addr.to(tl.pointer_type(conv_state_ref_ptr.dtype.element_ty))
+-    source_ptr = conv_state_ptr + source_state_idx * block_stride
+-    final_ptr = conv_state_ptr + final_state_idx * block_stride
+-
+-    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+-    offs_h = tl.arange(0, BLOCK_HISTORY)
+-    mask = (offs_d[:, None] < conv_dim) & (offs_h[None, :] < conv_history_len)
+-    final_values = tl.load(
+-        source_ptr
+-        + offs_d[:, None] * dim_stride
+-        + (commit_len - 1 + offs_h[None, :]) * token_stride,
+-        mask=mask,
+-    )
+-    if ALIGN_MODE:
+-        boundary_values = tl.load(
+-            source_ptr
+-            + offs_d[:, None] * dim_stride
+-            + (boundary_recovery_len - 1 + offs_h[None, :]) * token_stride,
+-            mask=mask & (boundary_state_idx > null_block_id),
+-        )
+-        boundary_ptr = conv_state_ptr + boundary_state_idx * block_stride
+-        tl.store(
+-            boundary_ptr
+-            + offs_d[:, None] * dim_stride
+-            + offs_h[None, :] * token_stride,
+-            boundary_values,
+-            mask=mask & (boundary_state_idx > null_block_id),
+-        )
+-    tl.store(
+-        final_ptr + offs_d[:, None] * dim_stride + offs_h[None, :] * token_stride,
+-        final_values,
+-        mask=mask,
+-    )
+-
+-
+ @triton.jit
+ def _commit_kda_state_kernel(
+     state_ref_ptr,
+diff --git a/vllm/models/qwen4_exp/common/qsa_cache.py b/vllm/models/qwen4_exp/common/qsa_cache.py
+index f960dea071947394459a64388707c720c20bebec..786e82704ff416a38e73320e7113b9e66261723b 100644
+--- a/vllm/models/qwen4_exp/common/qsa_cache.py
++++ b/vllm/models/qwen4_exp/common/qsa_cache.py
+@@ -401,12 +401,53 @@ def build_qsa_metadata_triton(
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Build QSA side-cache and optional pre-indexer work metadata."""
+     num_tokens = common_attn_metadata.num_actual_tokens
+-    num_mapped_tokens = int(common_attn_metadata.query_start_loc_cpu[-1])
+     token_to_req = token_to_req_buffer[:num_tokens]
+     logical_positions = logical_positions_buffer[:num_tokens]
+     visible_blocks = visible_blocks_buffer[:num_tokens]
+     slot_mapping = slot_mapping_buffer[:num_tokens]
+-    num_reqs = common_attn_metadata.query_start_loc.shape[0] - 1
++    if num_tokens == 0 and k_work_metadata_buffer is None:
++        return token_to_req, logical_positions, visible_blocks, slot_mapping
++    _launch_qsa_metadata_kernel(
++        common_attn_metadata.query_start_loc,
++        common_attn_metadata.seq_lens,
++        common_attn_metadata.slot_mapping,
++        common_attn_metadata.block_table_tensor,
++        token_to_req,
++        logical_positions,
++        visible_blocks,
++        slot_mapping,
++        k_work_metadata_buffer,
++        num_mapped_tokens=int(common_attn_metadata.query_start_loc_cpu[-1]),
++        storage_block_size=storage_block_size,
++        compress_ratio=compress_ratio,
++        circular_buffer_size=circular_buffer_size,
++        request_capacity=request_capacity,
++    )
++    if circular_buffer_size == 0 and compress_ratio == 1:
++        slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
++    return token_to_req, logical_positions, visible_blocks, slot_mapping
++
++
++def _launch_qsa_metadata_kernel(
++    query_start_loc: torch.Tensor,
++    seq_lens: torch.Tensor,
++    common_slot_mapping: torch.Tensor,
++    block_table: torch.Tensor,
++    token_to_req: torch.Tensor,
++    logical_positions: torch.Tensor,
++    visible_blocks: torch.Tensor,
++    slot_mapping: torch.Tensor,
++    k_work_metadata_buffer: torch.Tensor | None,
++    *,
++    num_mapped_tokens: int,
++    storage_block_size: int,
++    compress_ratio: int,
++    circular_buffer_size: int,
++    request_capacity: int | None,
++) -> None:
++    """Fill QSA metadata in place; capture-safe given fixed shapes and scalars."""
++    num_tokens = token_to_req.shape[0]
++    num_reqs = query_start_loc.shape[0] - 1
+     assert num_reqs > 0
+ 
+     if k_work_metadata_buffer is not None:
+@@ -420,10 +461,6 @@ def build_qsa_metadata_triton(
+         request_scan_size = 1
+         max_num_work = 0
+ 
+-    if num_tokens == 0 and k_work_metadata_buffer is None:
+-        return token_to_req, logical_positions, visible_blocks, slot_mapping
+-
+-    block_table = common_attn_metadata.block_table_tensor
+     num_search_steps = int(math.ceil(math.log2(num_reqs)))
+     work_search_steps = int(math.ceil(math.log2(num_reqs)))
+     # The same grid covers token tiles and, for the compressed cache, work tiles.
+@@ -432,9 +469,9 @@ def build_qsa_metadata_triton(
+         cdiv(max_num_work, 256) if k_work_metadata_buffer is not None else 0
+     )
+     _build_qsa_metadata_kernel[(max(num_token_blocks, num_work_blocks, 1),)](
+-        common_attn_metadata.query_start_loc,
+-        common_attn_metadata.seq_lens,
+-        common_attn_metadata.slot_mapping,
++        query_start_loc,
++        seq_lens,
++        common_slot_mapping,
+         block_table,
+         token_to_req,
+         logical_positions,
+@@ -459,9 +496,6 @@ def build_qsa_metadata_triton(
+         WORK_BLOCK_SIZE=256,
+         num_warps=4,
+     )
+-    if circular_buffer_size == 0 and compress_ratio == 1:
+-        slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
+-    return token_to_req, logical_positions, visible_blocks, slot_mapping
+ 
+ 
+ def _build_qsa_metadata_torch(
+@@ -584,6 +618,8 @@ class QSAForwardMetadata(AttentionMetadata):
+     logical_positions: torch.Tensor
+     visible_blocks: torch.Tensor
+     k_work_metadata: torch.Tensor
++    common_slot_mapping: torch.Tensor
++    num_mapped_tokens: int
+     num_actual_tokens: int
+     num_decodes: int
+     num_decode_tokens: int
+@@ -600,6 +636,9 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
+     """Build QSA metadata from vLLM's cache-group-specific common metadata."""
+ 
+     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
++    supports_draft_decode_metadata_update = HAS_TRITON and (  # MBX A/B gate
++        __import__("os").environ.get("MBX_FUSED_DRAFT", "1") != "0"
++    )
+ 
+     def __init__(
+         self,
+@@ -711,6 +750,8 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
+             logical_positions=logical_positions,
+             visible_blocks=visible_blocks,
+             k_work_metadata=k_work_metadata,
++            common_slot_mapping=common_attn_metadata.slot_mapping,
++            num_mapped_tokens=int(common_attn_metadata.query_start_loc_cpu[-1]),
+             num_actual_tokens=num_tokens,
+             num_decodes=num_decodes,
+             num_decode_tokens=num_decode_tokens,
+@@ -723,6 +764,29 @@ class QSAMetadataBuilder(AttentionMetadataBuilder[QSAForwardMetadata]):
+             compress_ratio=self.compress_ratio,
+         )
+ 
++    def update_draft_decode_metadata(self, metadata: QSAForwardMetadata) -> None:
++        if metadata.num_actual_tokens == 0:
++            return
++        build_k_work = not self.is_circular_buffer and self.compress_ratio != 1
++        _launch_qsa_metadata_kernel(
++            metadata.query_start_loc,
++            metadata.seq_lens,
++            metadata.common_slot_mapping,
++            metadata.block_table,
++            metadata.token_to_req,
++            metadata.logical_positions,
++            metadata.visible_blocks,
++            metadata.slot_mapping,
++            metadata.k_work_metadata if build_k_work else None,
++            num_mapped_tokens=metadata.num_mapped_tokens,
++            storage_block_size=self.storage_block_size,
++            compress_ratio=self.compress_ratio,
++            circular_buffer_size=(
++                self.kv_cache_spec.block_size if self.is_circular_buffer else 0
++            ),
++            request_capacity=self.request_capacity if build_k_work else None,
++        )
++
+ 
+ class QSAStateBackend(AttentionBackend):
+     """Key-only dummy backend for out-of-band QSA side-cache operations."""
+diff --git a/vllm/v1/attention/backends/gdn_attn.py b/vllm/v1/attention/backends/gdn_attn.py
+index 08369adcb1a3707476ba3997167448385bccb15a..a9f5d5ac033387072c3a016b66c355031ef1e5e8 100644
+--- a/vllm/v1/attention/backends/gdn_attn.py
++++ b/vllm/v1/attention/backends/gdn_attn.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Backend for GatedDeltaNet attention."""
+ 
++import math
+ from dataclasses import dataclass, replace
+ from typing import Literal
+ 
+@@ -28,6 +29,47 @@ from vllm.v1.attention.backends.utils import (
+ )
+ from vllm.v1.kv_cache_interface import MambaSpec
+ 
++# FlashInfer's GDN prefill emits states every N tokens, N a multiple of its
++# 64-token chunk, so checkpoint offsets must be multiples of 64.
++FLASHINFER_GDN_CHECKPOINT_ALIGNMENT = 64
++
++
++def plan_flashinfer_checkpoints(
++    offsets: list[int], query_lens: list[int]
++) -> tuple[int, list[int], list[int]]:
++    """Lay out internal checkpoints as FlashInfer GDN prefill emits them.
++
++    Args:
++        offsets: Checkpoint offset into each checkpoint row's query, 0 for
++            none. The last ``len(query_lens)`` rows are the prefill kernel's.
++        query_lens: Query length of each sequence the prefill kernel runs.
++
++    Returns:
++        ``(every_n_tokens, cu_starts, rows)``: the stride shared by every
++        checkpoint in the batch, cumulative per-sequence checkpoint counts,
++        and the index of each checkpoint row's state among the emitted ones.
++
++    """
++    every_n_tokens = math.gcd(*offsets)
++    cu_starts = [0]
++    for query_len in query_lens:
++        cu_starts.append(cu_starts[-1] + query_len // every_n_tokens)
++    first = len(offsets) - len(query_lens)
++    rows = [0] * len(offsets)
++    for i, offset in enumerate(offsets[first:]):
++        if offset:
++            rows[first + i] = cu_starts[i] + offset // every_n_tokens - 1
++    return every_n_tokens, cu_starts, rows
++
++
++@dataclass
++class GDNFlashInferCheckpointPlan:
++    every_n_tokens: int
++    num_checkpoints: int
++    cu_starts: torch.Tensor
++    # Per checkpoint row, its state among the ``num_checkpoints`` emitted.
++    rows: torch.Tensor
++
+ 
+ class GDNAttentionBackend(AttentionBackend):
+     @staticmethod
+@@ -54,6 +96,7 @@ class GDNAttentionMetadata:
+     num_actual_tokens: int
+ 
+     checkpoint: MambaPrefillCheckpointMetadata | None = None
++    flashinfer_checkpoint_plan: GDNFlashInferCheckpointPlan | None = None
+     has_initial_state: torch.Tensor | None = None
+ 
+     spec_query_start_loc: torch.Tensor | None = None  # shape: [num_spec_decodes + 1,]
+@@ -116,6 +159,14 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
+         ]
+         _, self.gdn_prefill_backend = _resolve_gdn_prefill_backend(vllm_config)
+         self._check_chunk_metadata_override(type(self), self.gdn_prefill_backend)
++        # Only the Qwen GDN layer opts in on FlashInfer; KDA layers sharing this
++        # backend export checkpoints their own way.
++        checkpoint_alignment = kv_cache_spec.prefill_checkpoint_alignment
++        self.plan_flashinfer_checkpoints = (
++            self.gdn_prefill_backend == "flashinfer"
++            and checkpoint_alignment is not None
++            and checkpoint_alignment % FLASHINFER_GDN_CHECKPOINT_ALIGNMENT == 0
++        )
+ 
+         if self.speculative_config:
+             assert self.speculative_config.num_speculative_tokens is not None
+@@ -495,7 +546,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
+                         cu_seqlens=prefill_query_start_loc,
+                     )
+                 )
+-            else:
++            elif self.gdn_prefill_backend != "flashinfer":
++                # FlashInfer consumes cu_seqlens, not FLA chunk metadata.
+                 chunk_indices, chunk_offsets = self._build_chunk_metadata(
+                     prefill_query_start_loc,
+                     prefill_query_start_loc_cpu,
+@@ -528,6 +580,25 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
+                 request_rows = (~spec_sequence_masks_cpu).nonzero().flatten().tolist()
+             checkpoint = self.checkpoint_builder.build(m, request_rows)
+ 
++        flashinfer_checkpoint_plan: GDNFlashInferCheckpointPlan | None = None
++        if checkpoint is not None and self.plan_flashinfer_checkpoints:
++            assert checkpoint.offsets is not None
++            assert checkpoint.query_lens is not None
++            # The prefill kernel runs the trailing checkpoint rows.
++            num_prefill_rows = prefill_query_start_loc_cpu.shape[0] - 1
++            every_n_tokens, cu_starts, rows = plan_flashinfer_checkpoints(
++                checkpoint.offsets, checkpoint.query_lens[-num_prefill_rows:]
++            )
++            plan = async_tensor_h2d(
++                cu_starts + rows, query_start_loc.device, torch.int64
++            )
++            flashinfer_checkpoint_plan = GDNFlashInferCheckpointPlan(
++                every_n_tokens=every_n_tokens,
++                num_checkpoints=cu_starts[-1],
++                cu_starts=plan[: len(cu_starts)],
++                rows=plan[len(cu_starts) :],
++            )
++
+         # Function code counted on either presency non-spec decode or spec decode,
+         # but not both.
+         assert not (num_decodes > 0 and num_spec_decodes > 0), (
+@@ -606,6 +677,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
+             num_spec_decode_tokens=num_spec_decode_tokens,
+             num_actual_tokens=m.num_actual_tokens,
+             checkpoint=checkpoint,
++            flashinfer_checkpoint_plan=flashinfer_checkpoint_plan,
+             has_initial_state=has_initial_state,
+             chunk_indices=chunk_indices,
+             chunk_offsets=chunk_offsets,
+diff --git a/vllm/v1/attention/backends/gdn_recoverssm.py b/vllm/v1/attention/backends/gdn_recoverssm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..fc37b57c18916b07ef83bea0bc78b020501c64e9
+--- /dev/null
++++ b/vllm/v1/attention/backends/gdn_recoverssm.py
+@@ -0,0 +1,207 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""GDN attention metadata for RecoverSSM speculative decode (Qwen-style Gated DeltaNet).
++
++Wraps the generic GDN builder: every active decode row runs through the spec path (a
++draft-less step is a T=1 window), the spec state indices keep only the checkpoint
++column, num_accepted_tokens is always 1 (the checkpoint and the compacted conv window
++already hold the accepted state), and the metadata carries what the post-sampling commit
++needs. Mirrors the Kimi-K3 KDA builder's RecoverSSM handling."""
++
++from dataclasses import dataclass, field, fields
++from typing import Any
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.v1.attention.backend import AttentionCGSupport, CommonAttentionMetadata
++from vllm.v1.attention.backends.gdn_attn import (
++    GDNAttentionBackend,
++    GDNAttentionMetadata,
++    GDNAttentionMetadataBuilder,
++)
++from vllm.v1.attention.backends.recoverssm_metadata import (
++    RecoverSSMMetadata,
++    RecoverSSMPostprocessMetadata,
++    recoverssm_request_indices,
++    recoverssm_spec_rows,
++)
++
++logger = init_logger(__name__)
++
++
++@dataclass
++class GDNRecoverSSMCommitMetadata:
++    state_indices: torch.Tensor  # [num_spec_decodes, 1]
++    query_start_loc: torch.Tensor  # [num_spec_decodes + 1]
++    request_indices: (
++        torch.Tensor | None
++    )  # batch rows of the spec requests (None: rows 0..n-1)
++    block_table: torch.Tensor | None  # align mode
++    num_computed_tokens: torch.Tensor | None
++    block_size: int | None
++    max_seq_len: int | None = None
++
++
++@dataclass
++class GDNRecoverSSMMetadata(GDNAttentionMetadata, RecoverSSMMetadata):
++    recoverssm_commit: GDNRecoverSSMCommitMetadata | None = None
++    recoverssm_context: Any = field(default=None, repr=False, compare=False)
++
++    def commit_recoverssm_state(
++        self, num_accepted_tokens: torch.Tensor
++    ) -> RecoverSSMPostprocessMetadata | None:
++        c = self.recoverssm_commit
++        if c is None:
++            return None
++        n = self.num_spec_decodes
++        self.recoverssm_context.commit(
++            num_accepted_tokens,
++            c.state_indices[:n, 0],
++            c.query_start_loc[: n + 1],
++            request_indices=c.request_indices,
++            block_table=c.block_table,
++            num_computed_tokens=c.num_computed_tokens,
++            mamba_block_size=c.block_size,
++            max_seq_len=c.max_seq_len,
++        )
++        if c.block_table is None:
++            return None
++        assert c.block_size is not None and c.num_computed_tokens is not None
++        return RecoverSSMPostprocessMetadata(
++            num_spec_decodes=n,
++            request_indices=c.request_indices,
++            block_table=c.block_table,
++            num_computed_tokens=c.num_computed_tokens,
++            block_size=c.block_size,
++        )
++
++
++class GDNRecoverSSMMetadataBuilder(GDNAttentionMetadataBuilder):
++    # Uniform spec-decode batches replay as FULL graphs: the base builder stages the
++    # state indices, query offsets and accepted counts into persistent buffers and pads
++    # the batch with null-state, zero-length rows, which the verify kernel skips. The
++    # commit runs after sampling, outside the graph, on the staged tensors.
++    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
++
++    def __init__(self, kv_cache_spec, layer_names, vllm_config, device) -> None:
++        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
++        max_reqs = vllm_config.scheduler_config.max_num_seqs
++        self._ones = torch.ones(max_reqs, dtype=torch.int32, device=device)
++        self._context: Any = None
++        self._logged = False
++        self._capturing = False
++
++    def _get_context(self):
++        if self._context is None:
++            from vllm.model_executor.layers.mamba.gdn.recoverssm_gdn import (
++                GDNRecoverSSMCommitContext,
++            )
++
++            fc = self.vllm_config.compilation_config.static_forward_context
++            layers = [fc[name] for name in self.layer_names]
++            self._context = GDNRecoverSSMCommitContext.create(
++                layers,
++                spec_query_len=1 + self.num_spec,
++                max_num_reqs=self.vllm_config.scheduler_config.max_num_seqs,
++            )
++            settings = (self.vllm_config.additional_config or {}).get("rtx_spark", {})
++            pipeline = getattr(self, "_rtx_gdn_pipeline", None)
++            if pipeline is not None:
++                group = pipeline.add_group(self._context, layers, self.kv_cache_spec.block_size)
++                self._context.replay_group = (group, pipeline)
++            self._context.single_request_commit = settings.get("gdn_single_request_commit", False)
++            logger.info(
++                "GDN RecoverSSM commit context: %d layers, spec_query_len %d",
++                len(layers),
++                1 + self.num_spec,
++            )
++        return self._context
++
++    def build(  # type: ignore[override]
++        self,
++        common_prefix_len: int,
++        common_attn_metadata: CommonAttentionMetadata,
++        num_accepted_tokens: torch.Tensor | None = None,
++        num_decode_draft_tokens_cpu: torch.Tensor | None = None,
++        fast_build: bool = False,
++    ) -> "GDNRecoverSSMMetadata":
++        m = common_attn_metadata
++        rows = None
++        if self.use_spec_decode and num_decode_draft_tokens_cpu is not None:
++            if self._capturing and m.is_prefilling is None:
++                # CUDA graph capture: dummy decode batches, every row a spec window.
++                m = m.replace(is_prefilling=torch.zeros(m.num_reqs, dtype=torch.bool))
++            if m.is_prefilling is None or m.is_prefilling.device.type != "cpu":
++                raise ValueError("GDN RecoverSSM needs the CPU is_prefilling mask")
++            # Positive counts only defeat the base builder's "no drafts -> regular
++            # decode" shortcut: RecoverSSM keeps every post-prefill row on the spec path
++            # (extended conv window).
++            num_decode_draft_tokens_cpu, rows = recoverssm_spec_rows(
++                m.is_prefilling,
++                m.query_start_loc_cpu,
++                num_decode_draft_tokens_cpu,
++                m.num_reqs,
++            )
++        meta = super().build(
++            common_prefix_len,
++            m,
++            num_accepted_tokens=num_accepted_tokens,
++            num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
++            fast_build=fast_build,
++        )
++        base = {f.name: getattr(meta, f.name) for f in fields(meta)}
++        commit = None
++        if meta.num_spec_decodes > 0:
++            n = meta.num_spec_decodes
++            assert meta.spec_state_indices_tensor is not None
++            base["spec_state_indices_tensor"] = meta.spec_state_indices_tensor[:, :1]
++            # One accepted token per row: the checkpoint already holds the accepted
++            # state. Sized like the (possibly graph-padded) state indices.
++            base["num_accepted_tokens"] = self._ones[
++                : base["spec_state_indices_tensor"].shape[0]
++            ]
++            if rows is None:
++                raise ValueError("GDN RecoverSSM: spec rows without draft counts")
++            request_indices = recoverssm_request_indices(
++                rows, n, m.query_start_loc.device
++            )
++            align = self.vllm_config.cache_config.mamba_cache_mode == "align"
++            commit = GDNRecoverSSMCommitMetadata(
++                state_indices=base["spec_state_indices_tensor"],
++                query_start_loc=meta.spec_query_start_loc,
++                request_indices=request_indices,
++                block_table=m.block_table_tensor if align else None,
++                num_computed_tokens=m.compute_num_computed_tokens() if align else None,
++                block_size=self.kv_cache_spec.block_size if align else None,
++                max_seq_len=m.max_seq_len,
++            )
++            if not self._logged:
++                self._logged = True
++                logger.info(
++                    "GDN RecoverSSM path taken: %d spec rows, align=%s", n, align
++                )
++        return GDNRecoverSSMMetadata(
++            **base,
++            recoverssm_commit=commit,
++            recoverssm_context=self._get_context() if commit is not None else None,
++        )
++
++    def build_for_cudagraph_capture(
++        self, common_attn_metadata: CommonAttentionMetadata
++    ):
++        self._capturing = True
++        try:
++            return super().build_for_cudagraph_capture(common_attn_metadata)
++        finally:
++            self._capturing = False
++
++
++class GDNRecoverSSMAttentionBackend(GDNAttentionBackend):
++    @staticmethod
++    def get_name() -> str:
++        return "GDN_RECOVERSSM"
++
++    @staticmethod
++    def get_builder_cls() -> type[GDNRecoverSSMMetadataBuilder]:
++        return GDNRecoverSSMMetadataBuilder
+diff --git a/vllm/v1/attention/backends/mamba_attn.py b/vllm/v1/attention/backends/mamba_attn.py
+index 3e7ae905a30d8964d3bc6af78de95911a2e63a34..afb5f59b750ef954431994678eb02469588e241c 100644
+--- a/vllm/v1/attention/backends/mamba_attn.py
++++ b/vllm/v1/attention/backends/mamba_attn.py
+@@ -104,7 +104,12 @@ class BaseMambaAttentionMetadataBuilder(AttentionMetadataBuilder[M], abc.ABC):
+         self.compilation_config = vllm_config.compilation_config
+         self.num_spec_tokens: int = vllm_config.num_speculative_tokens
+         self.use_spec_decode = self.num_spec_tokens > 0
+-        self.use_replayssm = vllm_config.cache_config.use_replayssm
++        # RecoverSSM also rides on --use-replayssm but keeps its own metadata; the
++        # Mamba2 ReplaySSM ring-buffer workspaces below are not used then.
++        self.use_replayssm = (
++            vllm_config.cache_config.use_replayssm
++            and not vllm_config.cache_config.use_recoverssm
++        )
+         self.replayssm_buffer_len = vllm_config.cache_config.replayssm_buffer_len
+         self.use_flashinfer_replayssm = (
+             self.use_replayssm
+diff --git a/vllm/v1/attention/backends/ple_recoverssm.py b/vllm/v1/attention/backends/ple_recoverssm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..28cff01843244da5ec0d4a80b699d2850bb39a41
+--- /dev/null
++++ b/vllm/v1/attention/backends/ple_recoverssm.py
+@@ -0,0 +1,344 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""RecoverSSM protocol for the Qwen4Exp PLE short-conv layer.
++
++When the GDN layers run RecoverSSM, the runner resets the shared num_accepted_tokens to
++1 after each commit (align mode). The PLE dilated short conv keeps an extended window in
++one state block and reads it at num_accepted - 1, so it must follow the same protocol:
++every active decode row takes the spec path, the conv reads at offset 0, and after
++sampling the accepted window is compacted to the front (the shared RecoverSSM compaction
++kernel; in align mode it also writes the block-boundary window)."""
++
++from dataclasses import dataclass, field, fields
++from typing import Any
++
++import torch
++
++from vllm.logger import init_logger
++from vllm.model_executor.layers.mamba.ops.recoverssm import (
++    compact_conv_state_kernel,
++    prepare_commit_plan_kernel,
++)
++from vllm.model_executor.layers.mamba.recoverssm_utils import (
++    recoverssm_ptr_table,
++    recoverssm_require,
++)
++from vllm.triton_utils import triton
++from vllm.v1.attention.backend import AttentionCGSupport
++from vllm.v1.attention.backends.recoverssm_metadata import (
++    RecoverSSMMetadata,
++    RecoverSSMPostprocessMetadata,
++    recoverssm_request_indices,
++    recoverssm_spec_rows,
++)
++from vllm.v1.attention.backends.short_conv_attn import (
++    PleShortConvAttentionBackend,
++    PleShortConvAttentionMetadata,
++    PleShortConvAttentionMetadataBuilder,
++)
++from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
++
++logger = init_logger(__name__)
++
++
++def _require(cond: bool, msg: str) -> None:
++    recoverssm_require(cond, msg, "PLE RecoverSSM")
++
++
++class _PleConvCommit:
++    def __init__(self, conv_states, spec_query_len: int, max_num_reqs: int):
++        from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
++
++        _require(len(conv_states) > 0, "PLE commit requires at least one layer")
++        if not is_conv_state_dim_first():
++            conv_states = [
++                s.transpose(-1, -2) for s in conv_states
++            ]  # -> [blocks, C, W]
++        self.conv_states = list(conv_states)
++        ref = self.conv_states[0]
++        _require(ref.ndim == 3, "PLE conv state must be [blocks, dim, window]")
++        dev = ref.device
++        for s in self.conv_states:
++            _require(
++                s.shape == ref.shape
++                and s.dtype == ref.dtype
++                and s.stride()[1:] == ref.stride()[1:]
++                and s.device == dev,
++                "PLE layers need matching conv states",
++            )
++        self.conv_dim, conv_len = ref.shape[1], ref.shape[2]
++        self.hist = conv_len - spec_query_len + 1
++        _require(self.hist > 0, "PLE conv state is shorter than its window")
++        self.spec_query_len = spec_query_len
++        t = lambda xs: torch.tensor(xs, dtype=torch.int64, device=dev)
++        self.base = recoverssm_ptr_table(self.conv_states, dev)
++        self.bstride = t([s.stride(0) for s in self.conv_states])
++        self.dstride = t([s.stride(1) for s in self.conv_states])
++        self.tstride = t([s.stride(2) for s in self.conv_states])
++        z = lambda: torch.empty(max_num_reqs, dtype=torch.int32, device=dev)
++        self.commit_lens, self.final_idx, self.bnd_idx, self.bnd_len = (
++            z(),
++            z(),
++            z(),
++            z(),
++        )
++
++    def commit(
++        self,
++        num_accepted_tokens,
++        state_indices,
++        query_start_loc,
++        request_indices=None,
++        block_table=None,
++        num_computed_tokens=None,
++        mamba_block_size=None,
++    ):
++        batch = state_indices.shape[0]
++        if batch == 0:
++            return
++        _require(state_indices.ndim == 1, "state indices must be one-dimensional")
++        _require(
++            batch <= self.commit_lens.shape[0],
++            "PLE commit batch exceeds its plan capacity",
++        )
++        _require(
++            query_start_loc.ndim == 1 and query_start_loc.shape[0] == batch + 1,
++            "PLE commit metadata is incompatible",
++        )
++        _require(
++            request_indices is None or request_indices.shape[0] >= batch,
++            "PLE request mapping is too short",
++        )
++        _require(
++            num_accepted_tokens.ndim == 1
++            and (request_indices is not None or num_accepted_tokens.shape[0] >= batch),
++            "PLE accepted-token counts are too short",
++        )
++        _align = (block_table, num_computed_tokens, mamba_block_size)
++        _require(
++            all(x is None for x in _align) or all(x is not None for x in _align),
++            "PLE align metadata is incomplete",
++        )
++        _require(
++            mamba_block_size is None or mamba_block_size >= self.spec_query_len,
++            "PLE align block size must cover one speculative window",
++        )
++        _require(
++            block_table is None or block_table.ndim == 2,
++            "PLE block table must be two-dimensional",
++        )
++        _dev = self.conv_states[0].device
++        _require(
++            all(
++                t_ is None or t_.device == _dev
++                for t_ in (
++                    num_accepted_tokens,
++                    state_indices,
++                    query_start_loc,
++                    request_indices,
++                    block_table,
++                    num_computed_tokens,
++                )
++            ),
++            "PLE commit inputs must be on the same device",
++        )
++        bt = (0, 0) if block_table is None else block_table.stride()
++        prepare_commit_plan_kernel[(batch,)](
++            num_accepted_tokens,
++            request_indices,
++            state_indices,
++            query_start_loc,
++            block_table,
++            num_computed_tokens,
++            self.commit_lens,
++            self.final_idx,
++            self.bnd_idx,
++            self.bnd_len,
++            NULL_BLOCK_ID,
++            mamba_block_size or 1,
++            block_table.shape[1] if block_table is not None else 1,
++            num_accepted_tokens.stride(0),
++            request_indices.stride(0) if request_indices is not None else 0,
++            state_indices.stride(0),
++            query_start_loc.stride(0),
++            bt[0],
++            bt[1],
++            0 if num_computed_tokens is None else num_computed_tokens.stride(0),
++            SPEC_QUERY_LEN=self.spec_query_len,
++            num_warps=1,
++        )
++        compact_conv_state_kernel[
++            (triton.cdiv(self.conv_dim, 256), batch, len(self.conv_states))
++        ](
++            self.conv_states[0],
++            self.base,
++            self.bstride,
++            self.dstride,
++            self.tstride,
++            state_indices,
++            self.commit_lens,
++            self.final_idx,
++            self.bnd_idx,
++            self.bnd_len,
++            NULL_BLOCK_ID,
++            self.conv_dim,
++            self.hist,
++            state_indices.stride(0),
++            BLOCK_D=256,
++            BLOCK_HISTORY=triton.next_power_of_2(self.hist),
++            ALIGN_MODE=block_table is not None,
++            num_warps=4,
++        )
++
++
++@dataclass
++class PleRecoverSSMCommitMetadata:
++    state_indices: torch.Tensor  # [n]
++    query_start_loc: torch.Tensor  # [n + 1]
++    request_indices: torch.Tensor | None
++    block_table: torch.Tensor | None
++    num_computed_tokens: torch.Tensor | None
++    block_size: int | None
++
++
++@dataclass
++class PleRecoverSSMMetadata(PleShortConvAttentionMetadata, RecoverSSMMetadata):
++    recoverssm_commit: PleRecoverSSMCommitMetadata | None = None
++    recoverssm_context: Any = field(default=None, repr=False, compare=False)
++
++    def commit_recoverssm_state(self, num_accepted_tokens):
++        c = self.recoverssm_commit
++        if c is None:
++            return None
++        n = self.num_spec_decodes
++        self.recoverssm_context.commit(
++            num_accepted_tokens,
++            c.state_indices[:n],
++            c.query_start_loc[: n + 1],
++            request_indices=c.request_indices,
++            block_table=c.block_table,
++            num_computed_tokens=c.num_computed_tokens,
++            mamba_block_size=c.block_size,
++        )
++        if c.block_table is None:
++            return None
++        assert c.block_size is not None and c.num_computed_tokens is not None
++        return RecoverSSMPostprocessMetadata(
++            num_spec_decodes=n,
++            request_indices=c.request_indices,
++            block_table=c.block_table,
++            num_computed_tokens=c.num_computed_tokens,
++            block_size=c.block_size,
++        )
++
++
++class PleRecoverSSMMetadataBuilder(PleShortConvAttentionMetadataBuilder):
++    # Same as the GDN RecoverSSM builder: uniform spec-decode batches replay as FULL
++    # graphs on the base builder's staged, null-padded buffers; the commit runs after
++    # sampling, outside the graph.
++    _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
++
++    def __init__(self, kv_cache_spec, layer_names, vllm_config, device) -> None:
++        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
++        self._ones = torch.ones(
++            vllm_config.scheduler_config.max_num_seqs, dtype=torch.int32, device=device
++        )
++        self._ctx: _PleConvCommit | None = None
++        self._logged = False
++        self._capturing = False
++
++    def _get_ctx(self):
++        if self._ctx is None:
++            fc = self.vllm_config.compilation_config.static_forward_context
++            convs = [fc[name].kv_cache[0] for name in self.layer_names]
++            ctx = _PleConvCommit(
++                convs, 1 + self.num_spec, self.vllm_config.scheduler_config.max_num_seqs
++            )
++            self._ctx = ctx
++            logger.info(
++                "PLE RecoverSSM commit context: %d layers, history %d",
++                len(convs),
++                ctx.hist,
++            )
++        return self._ctx
++
++    def build(
++        self,
++        common_prefix_len,
++        common_attn_metadata,
++        fast_build=False,
++        *,
++        num_accepted_tokens=None,
++        num_decode_draft_tokens_cpu=None,
++        **kwargs,
++    ):  # type: ignore[override]
++        m = common_attn_metadata
++        rows = None
++        if self.use_spec_decode and num_decode_draft_tokens_cpu is not None:
++            if self._capturing and m.is_prefilling is None:
++                # CUDA graph capture: dummy decode batches, every row a spec window.
++                m = m.replace(is_prefilling=torch.zeros(m.num_reqs, dtype=torch.bool))
++            if m.is_prefilling is None or m.is_prefilling.device.type != "cpu":
++                raise ValueError("PLE RecoverSSM needs the CPU is_prefilling mask")
++            # the same classification as the GDN builder, so both commits map the same
++            # requests
++            num_decode_draft_tokens_cpu, rows = recoverssm_spec_rows(
++                m.is_prefilling,
++                m.query_start_loc_cpu,
++                num_decode_draft_tokens_cpu,
++                m.num_reqs,
++            )
++        meta = super().build(
++            common_prefix_len,
++            m,
++            fast_build,
++            num_accepted_tokens=num_accepted_tokens,
++            num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
++            **kwargs,
++        )
++        if (
++            not isinstance(meta, PleShortConvAttentionMetadata)
++            or meta.num_spec_decodes == 0
++        ):
++            return meta
++        base = {f.name: getattr(meta, f.name) for f in fields(meta)}
++        n = meta.num_spec_decodes
++        # sized like the (possibly graph-padded) state indices
++        assert meta.spec_state_indices_tensor is not None
++        num_rows = meta.spec_state_indices_tensor.shape[0]
++        base["num_accepted_tokens"] = self._ones[:num_rows]
++        if rows is None:
++            raise ValueError("PLE RecoverSSM: spec rows without draft counts")
++        req_idx = recoverssm_request_indices(rows, n, m.query_start_loc.device)
++        align = self.vllm_config.cache_config.mamba_cache_mode == "align"
++        commit = PleRecoverSSMCommitMetadata(
++            state_indices=meta.spec_state_indices_tensor,
++            query_start_loc=meta.spec_query_start_loc,
++            request_indices=req_idx,
++            block_table=m.block_table_tensor if align else None,
++            num_computed_tokens=m.compute_num_computed_tokens() if align else None,
++            block_size=self.kv_cache_spec.block_size if align else None,
++        )
++        if not self._logged:
++            self._logged = True
++            logger.info("PLE RecoverSSM path taken: %d spec rows, align=%s", n, align)
++        return PleRecoverSSMMetadata(
++            **base, recoverssm_commit=commit, recoverssm_context=self._get_ctx()
++        )
++
++    def build_for_cudagraph_capture(self, common_attn_metadata):
++        self._capturing = True
++        try:
++            return super().build_for_cudagraph_capture(common_attn_metadata)
++        finally:
++            self._capturing = False
++
++
++class PleRecoverSSMAttentionBackend(PleShortConvAttentionBackend):
++    @staticmethod
++    def get_name() -> str:
++        return "PLE_SHORT_CONV_RECOVERSSM"
++
++    @staticmethod
++    def get_builder_cls() -> type[PleRecoverSSMMetadataBuilder]:
++        return PleRecoverSSMMetadataBuilder
+diff --git a/vllm/v1/attention/backends/recoverssm_metadata.py b/vllm/v1/attention/backends/recoverssm_metadata.py
+index 7e4cca68f8b33db293cefd54f9add6f0d5440cf9..b1339e9523bf1e38b4bd292864375070c2576067 100644
+--- a/vllm/v1/attention/backends/recoverssm_metadata.py
++++ b/vllm/v1/attention/backends/recoverssm_metadata.py
+@@ -24,3 +24,41 @@ class RecoverSSMMetadata(abc.ABC):
+         self, num_accepted_tokens: torch.Tensor
+     ) -> RecoverSSMPostprocessMetadata | None:
+         raise NotImplementedError
++
++
++def recoverssm_spec_rows(
++    is_prefilling_cpu: torch.Tensor,
++    query_start_loc_cpu: torch.Tensor,
++    num_decode_draft_tokens_cpu: torch.Tensor,
++    num_reqs: int,
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Which batch rows take the RecoverSSM spec path, shared by the RecoverSSM metadata
++    builders (GDN, PLE).
++
++    Every active decode row does (a draft-less step is a window of one token), plus
++    every row that has drafts. Only the first ``num_reqs`` rows are real; padding rows
++    never take the spec path. Returns the draft-count vector to hand to the base builder
++    (1 for spec rows, -1 otherwise, padding included) and the spec rows in batch order,
++    which is also the order of the base builder's spec state indices."""
++    query_lens = query_start_loc_cpu[: num_reqs + 1].diff()
++    active_decode = (~is_prefilling_cpu[:num_reqs]) & (query_lens > 0)
++    spec_mask = (num_decode_draft_tokens_cpu[:num_reqs] >= 0) | active_decode
++    drafts = torch.full_like(num_decode_draft_tokens_cpu, -1)
++    drafts[:num_reqs] = torch.where(spec_mask, 1, -1).to(drafts.dtype)
++    return drafts, spec_mask.nonzero().flatten()
++
++
++def recoverssm_request_indices(
++    rows: torch.Tensor, num_spec_decodes: int, device: torch.device
++) -> torch.Tensor | None:
++    """None when the spec rows are exactly 0..n-1, else their batch rows (the commit
++    plan's request mapping). Raises if the base builder counted a different number of
++    spec rows than the classification above."""
++    if rows.numel() != num_spec_decodes:
++        raise ValueError(
++            f"RecoverSSM: {rows.numel()} spec rows classified, but the builder "
++            f"produced {num_spec_decodes}"
++        )
++    if num_spec_decodes == 0 or int(rows[-1]) == num_spec_decodes - 1:
++        return None
++    return rows.to(torch.int32).to(device, non_blocking=True)
+diff --git a/vllm/v1/attention/backends/short_conv_attn.py b/vllm/v1/attention/backends/short_conv_attn.py
+index 24bbee228d4fe2d9318afffe441eb454e2131100..5073fe644d4b9289f7dbb28f241dbf7f9551bf43 100644
+--- a/vllm/v1/attention/backends/short_conv_attn.py
++++ b/vllm/v1/attention/backends/short_conv_attn.py
+@@ -88,6 +88,7 @@ class PleShortConvAttentionMetadata(ShortConvAttentionMetadata):
+     spec_token_indx: torch.Tensor | None = None
+     non_spec_token_indx: torch.Tensor | None = None
+     num_decode_draft_tokens_cpu: torch.Tensor | None = None
++    mbx_ple_checkpoint: Any = None  # MBX 58: MambaPrefillCheckpointMetadata for the prefill rows
+ 
+ 
+ class PleShortConvAttentionBackend(ShortConvAttentionBackend):
+@@ -118,6 +119,12 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
+     ) -> None:
+         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+         self.num_spec = self.num_spec_tokens
++        # MBX 58: checkpoint metadata, only when the PLE spec carries a checkpoint block.
++        self._mbx_ckpt_builder = None
++        if getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0) > 0:
++            from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointBuilder
++
++            self._mbx_ckpt_builder = MambaPrefillCheckpointBuilder(vllm_config, kv_cache_spec)
+         self.use_full_cuda_graph = (
+             self.compilation_config.cudagraph_mode.has_full_cudagraphs()
+         )
+@@ -243,6 +250,30 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
+         num_accepted_tokens: torch.Tensor | None = None,
+         num_decode_draft_tokens_cpu: torch.Tensor | None = None,
+         **kwargs: Any,
++    ) -> PleShortConvAttentionMetadata:
++        meta = self._mbx_build_inner(  # MBX 58
++            common_prefix_len,
++            common_attn_metadata,
++            fast_build,
++            num_accepted_tokens=num_accepted_tokens,
++            num_decode_draft_tokens_cpu=num_decode_draft_tokens_cpu,
++            **kwargs,
++        )
++        if self._mbx_ckpt_builder is None:
++            return meta
++        from vllm._rtx_spark.recipes.qwen3_8_flash_next.helpers import mbx_ple_ckpt
++
++        return mbx_ple_ckpt.attach(self, meta, common_attn_metadata, num_decode_draft_tokens_cpu)
++
++    def _mbx_build_inner(  # MBX 58: the original build
++        self,
++        common_prefix_len: int,
++        common_attn_metadata: CommonAttentionMetadata,
++        fast_build: bool = False,
++        *,
++        num_accepted_tokens: torch.Tensor | None = None,
++        num_decode_draft_tokens_cpu: torch.Tensor | None = None,
++        **kwargs: Any,
+     ) -> PleShortConvAttentionMetadata:
+         m = common_attn_metadata
+         spec_sequence_masks_cpu: torch.Tensor | None = None
+diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
+index 03c6c5ff62acc46cdad8878e02ede91d8043f733..786b0f52a0a7520808f3afdd2197e05e3cee7fad 100644
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
++from vllm._rtx_spark import dual_cohort
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """KV-Cache Utilities."""
+ 
+@@ -2062,6 +2063,8 @@ def _annotate_eagle_groups(
+             ``_uses_trailing_mtp_layers``.
+ 
+     """
++    if dual_cohort.enabled():
++        dual_cohort.flag_native_groups(kv_cache_spec, kv_cache_groups)
+     spec_config = vllm_config.speculative_config
+     if spec_config is None or not spec_config.use_eagle_block_drop():
+         return
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 2e4fe55b96c2dede4cb9b767bab5babe08068f02..279c778831960b63682195d693c6f856e24b75f1 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -726,6 +726,20 @@ class SingleTypeKVCacheManager(ABC):
+         return None
+ 
+ 
++    @classmethod
++    def eagle_drop_tokens(cls, block_size: int, alignment_tokens: int) -> int:
++        """Tokens the eagle peek drops from a matched endpoint.
++
++        The coordinator widens its lookup bound by this amount so the peek can
++        still land on the candidate length. Managers may override this when
++        their usable proof endpoints have a coarser replay quantum than their
++        hash lookup alignment.
++        """
++        if cls.supports_fine_grained_hash_lookup and alignment_tokens < block_size:
++            return alignment_tokens
++        return block_size
++
++
+ class FullAttentionManager(SingleTypeKVCacheManager):
+     supports_fine_grained_hash_lookup: ClassVar[bool] = True
+ 
+@@ -866,22 +880,27 @@ class FullAttentionManager(SingleTypeKVCacheManager):
+             else request.num_prompt_tokens - 1
+         )
+         boundary_tokens = token_limit // hash_block_size * hash_block_size
+-        if boundary_tokens == 0 or boundary_tokens > num_tokens:
+-            return
+-        if boundary_tokens % self.block_size == 0:
+-            return
++        early = getattr(request, "_shared_branch_boundary", 0)
++        # Longer aliases can promote a block and discard old hashes. Reinsert
++        # the earlier proof after the normal, deeper point on every cache call.
++        boundaries = (boundary_tokens, early + hash_block_size) if early else (boundary_tokens,)
++        for boundary_tokens in boundaries:
++            if boundary_tokens == 0 or boundary_tokens > num_tokens:
++                continue
++            if boundary_tokens % self.block_size == 0:
++                continue
+ 
+-        blocks = self.req_to_blocks[request.request_id]
+-        block_idx = boundary_tokens // self.block_size
+-        if block_idx >= len(blocks):
+-            return
+-        self.block_pool.cache_partial_block(
+-            request=request,
+-            block=blocks[block_idx],
+-            num_tokens=boundary_tokens,
+-            kv_cache_group_id=self.kv_cache_group_id,
+-            block_size=self.block_size,
+-        )
++            blocks = self.req_to_blocks[request.request_id]
++            block_idx = boundary_tokens // self.block_size
++            if block_idx >= len(blocks):
++                continue
++            self.block_pool.cache_partial_block(
++                request=request,
++                block=blocks[block_idx],
++                num_tokens=boundary_tokens,
++                kv_cache_group_id=self.kv_cache_group_id,
++                block_size=self.block_size,
++            )
+ 
+ 
+ class RSWAManager(FullAttentionManager):
+@@ -931,6 +950,8 @@ class RSWAManager(FullAttentionManager):
+ 
+ 
+ class SlidingWindowManager(SingleTypeKVCacheManager):
++    supports_fine_grained_hash_lookup: ClassVar[bool] = True
++
+     def __init__(self, kv_cache_spec: SlidingWindowSpec, **kwargs) -> None:
+         super().__init__(kv_cache_spec, **kwargs)
+         self.sliding_window = kv_cache_spec.sliding_window
+@@ -970,9 +991,21 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         )
+         assert dcp_world_size == 1, "DCP not support sliding window attn now."
+         assert pcp_world_size == 1, "PCP not support sliding window attn now."
+-        # Sliding-window cache hits must stay at the group's physical block
+-        # granularity. resolve_block_hashes() converts finer-grained hashes to
+-        # that view when the hybrid-cache alignment is smaller than block_size.
++        block_size = kv_cache_spec.block_size
++        if alignment_tokens < block_size:
++            assert block_size % alignment_tokens == 0
++            assert alignment_tokens == block_pool.hash_block_size
++            return cls._find_fine_grained_cache_hit(
++                block_hashes=block_hashes,
++                max_length=max_length,
++                kv_cache_group_ids=kv_cache_group_ids,
++                block_pool=block_pool,
++                kv_cache_spec=kv_cache_spec,
++                drop_eagle_block=drop_eagle_block,
++                alignment_tokens=alignment_tokens,
++            )
++
++        assert alignment_tokens % block_size == 0
+         block_hashes = resolve_block_hashes(
+             block_hashes,
+             block_pool.hash_block_size,
+@@ -996,7 +1029,6 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+             [block_pool.null_block] * max_num_blocks
+             for _ in range(len(kv_cache_group_ids))
+         )
+-        block_size = kv_cache_spec.block_size
+         num_contiguous_blocks = 0
+         match_found = False
+         # Search from right to left and early stop when a match is found.
+@@ -1068,7 +1100,10 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+             # Fast path: when the coordinator imposes no alignment constraint.
+             return None
+         block_size = kv_cache_spec.block_size * dcp_world_size
+-        if alignment_tokens % block_size != 0:
++        fine_grained = (
++            dcp_world_size == 1 and alignment_tokens < kv_cache_spec.block_size
++        )
++        if not fine_grained and alignment_tokens % block_size != 0:
+             # The mask is block-granular, so a sub-block alignment cannot be
+             # represented exactly. This happens for hybrid offloading, where
+             # ``alignment_tokens`` is the full-attention chunk size and need not
+@@ -1076,6 +1111,8 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+             # Gemma). Fall back to dense: every block is reachable, which never
+             # drops a block that could serve a hit.
+             return None
++        if fine_grained:
++            assert kv_cache_spec.block_size % alignment_tokens == 0
+ 
+         # Contiguous blocks a hit needs at a boundary (incl. the EAGLE peek).
+         need = cls._contiguous_blocks_for_hit(
+@@ -1100,6 +1137,8 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+             else (None if retention_interval == 0 else retention_interval)
+         )
+         if segment_tokens is not None:
++            if segment_tokens < block_size:
++                return None
+             per_segment = segment_tokens // block_size
+             if need >= per_segment:
+                 # Every block is reachable; cache them all.
+@@ -1125,10 +1164,25 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         # the ``need``-block tail ending on each boundary explicitly.
+         if retention_interval is not None:
+             for boundary_tokens in reachable_boundaries:
+-                aligned = boundary_tokens // alignment_tokens * alignment_tokens
+-                end = aligned // block_size + shift
+-                for j in range(max(start_block, end - need), min(end_block, end)):
+-                    mask[j - start_block] = True
++                if fine_grained:
++                    hit = boundary_tokens // alignment_tokens * alignment_tokens
++                    endpoint = hit + block_size if use_eagle else hit
++                    first = (
++                        max(0, hit - (kv_cache_spec.sliding_window - 1)) // block_size
++                    )
++                    end = cdiv(hit, block_size)
++                    for j in range(max(start_block, first), min(end_block, end)):
++                        mask[j - start_block] = True
++                    if use_eagle and endpoint > 0:
++                        endpoint_page = (endpoint - 1) // block_size
++                        if start_block <= endpoint_page < end_block:
++                            mask[endpoint_page - start_block] = True
++                else:
++                    aligned = boundary_tokens // alignment_tokens * alignment_tokens
++                    end = aligned // block_size + shift
++                    for j in range(max(start_block, end - need), min(end_block, end)):
++                        mask[j - start_block] = True
++
+ 
+         return mask
+ 
+@@ -1170,6 +1224,188 @@ class SlidingWindowManager(SingleTypeKVCacheManager):
+         )
+ 
+ 
++    @classmethod
++    def eagle_drop_tokens(cls, block_size: int, alignment_tokens: int) -> int:
++        # Sparse prompt-tail aliases do not exist at every hash boundary. A
++        # physical-page peek always reaches a page endpoint that can prove the
++        # post-drop SWA window, including after fixed-point reconciliation.
++        return block_size
++
++
++    def _reachable_hit_boundaries(self, request: Request) -> list[int]:
++        boundaries = [request.num_prompt_tokens - 1]
++        early = getattr(request, "_shared_branch_boundary", 0)
++        if early:
++            boundaries.append(early)
++        tail = getattr(request, "_shared_branch_tail_alias", 0)
++        if tail:
++            boundaries.append(tail)
++        if request.shared_prefix_boundary:
++            boundaries.append(request.shared_prefix_boundary)
++        hash_block_size = self.block_pool.hash_block_size
++        if hash_block_size >= self.block_size:
++            return boundaries
++
++        # The lookup is capped at ``num_prompt_tokens - 1``. Convert that cap to
++        # the actual reusable hit before handing it to retention; shared prefix
++        # boundaries are already post-reconciliation hit positions.
++        endpoint = boundaries[0] // hash_block_size * hash_block_size
++        replay_hit = endpoint - self.block_size if self.use_eagle else endpoint
++        boundaries[0] = max(0, replay_hit)
++
++        # A different hybrid group can still rewind reconciliation to the
++        # scheduler-aligned hit that was reachable before fine lookup was
++        # enabled. Keep its SWA page span as a compatibility floor; otherwise
++        # sparse retention can turn an existing coarse hit into a miss.
++        coarse_hit = (
++            (request.num_prompt_tokens - 1)
++            // self.scheduler_block_size
++            * self.scheduler_block_size
++        )
++        if coarse_hit not in boundaries:
++            boundaries.append(coarse_hit)
++        return boundaries
++
++
++    @classmethod
++    def _find_fine_grained_cache_hit(
++        cls,
++        block_hashes: BlockHashList,
++        max_length: int,
++        kv_cache_group_ids: list[int],
++        block_pool: BlockPool,
++        kv_cache_spec: SlidingWindowSpec,
++        drop_eagle_block: bool,
++        alignment_tokens: int,
++    ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
++        """Find a hash-granularity SWA hit backed by physical cache pages.
++
++        Candidate endpoints are the physical pages and the sparse partial-block
++        entries published by producers. An endpoint is usable only when every
++        physical page intersecting the post-eagle sliding window is still
++        cached. Returned lists stay in physical-page units, with nulls
++        preserving global block table indices before the live window.
++        """
++        assert isinstance(block_hashes, Sequence)
++        block_size = kv_cache_spec.block_size
++        max_endpoint = (
++            min(
++                max_length // alignment_tokens,
++                len(block_hashes),
++            )
++            * alignment_tokens
++        )
++        eagle_drop = (
++            cls.eagle_drop_tokens(block_size, alignment_tokens)
++            if drop_eagle_block
++            else 0
++        )
++
++        for endpoint in range(max_endpoint, eagle_drop, -alignment_tokens):
++            endpoint_hash = block_hashes[endpoint // alignment_tokens - 1]
++            endpoint_blocks = block_pool.get_cached_block(
++                endpoint_hash, kv_cache_group_ids
++            )
++            if endpoint_blocks is None:
++                continue
++
++            hit_length = endpoint - eagle_drop
++            window_start = max(0, hit_length - (kv_cache_spec.sliding_window - 1))
++            first_page = window_start // block_size
++            end_page = cdiv(hit_length, block_size)
++            endpoint_page = (endpoint - 1) // block_size
++            computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
++                [block_pool.null_block] * end_page
++                for _ in range(len(kv_cache_group_ids))
++            )
++
++            complete = True
++            for page_idx in range(first_page, end_page):
++                cached: list[KVCacheBlock] | None
++                if page_idx == endpoint_page:
++                    cached = endpoint_blocks
++                else:
++                    page_end = (page_idx + 1) * block_size
++                    page_hash = block_hashes[page_end // alignment_tokens - 1]
++                    cached = block_pool.get_cached_block(page_hash, kv_cache_group_ids)
++                if cached is None:
++                    complete = False
++                    break
++                for group_blocks, block in zip(computed_blocks, cached):
++                    group_blocks[page_idx] = block
++
++            if complete:
++                return computed_blocks, hit_length
++
++        return tuple([] for _ in kv_cache_group_ids), 0
++
++
++    def _publish_partial_tail(self, request: Request, num_tokens: int) -> None:
++        """Make prompt-tail prefixes that end inside a cache block reachable.
++
++        Callers opt in from their own ``cache_blocks``; the base never calls
++        this. Whether a mid-block prefix is replayable is type-specific, so the
++        decision stays with each manager.
++        """
++        if self.block_size == self.block_pool.hash_block_size:
++            return
++        boundaries = self._partial_tail_boundaries(request)
++        if not boundaries:
++            return
++
++        blocks = self.req_to_blocks[request.request_id]
++        # Deepest prefix first: it stays the block's primary hash and the
++        # shallower ones attach as aliases rather than evicting it.
++        for boundary_tokens in sorted(set(boundaries), reverse=True):
++            if (
++                boundary_tokens <= 0
++                or boundary_tokens > num_tokens
++                or boundary_tokens % self.block_size == 0
++            ):
++                continue
++            block_idx = boundary_tokens // self.block_size
++            # RSWA nulls out blocks that fall behind its window; never alias one.
++            if block_idx >= len(blocks) or blocks[block_idx].is_null:
++                continue
++            self.block_pool.cache_partial_block(
++                request=request,
++                block=blocks[block_idx],
++                num_tokens=boundary_tokens,
++                kv_cache_group_id=self.kv_cache_group_id,
++                block_size=self.block_size,
++            )
++
++
++    def _partial_tail_boundaries(self, request: Request) -> tuple[int, ...]:
++        # floor(N / H) serves a longer consumer; floor((N - 1) / H) is the
++        # latest endpoint an immediate replay can query, since lookup is capped
++        # at N - 1.
++        hash_block_size = self.block_pool.hash_block_size
++        prompt_tokens = request.num_prompt_tokens
++        early = getattr(request, "_shared_branch_boundary", 0)
++        return (
++            *((early,) if early else ()),
++            getattr(request, "_shared_branch_tail_alias", 0),
++            prompt_tokens // hash_block_size * hash_block_size,
++            (prompt_tokens - 1) // hash_block_size * hash_block_size,
++        )
++
++
++    def cache_blocks(
++        self,
++        request: Request,
++        num_tokens: int,
++        retention_interval: int | None = None,
++        *,
++        replay_boundaries: Sequence[int],
++    ) -> None:
++        super().cache_blocks(
++            request, num_tokens, retention_interval=retention_interval,
++            replay_boundaries=(*replay_boundaries, *self._reachable_hit_boundaries(request)),
++        )
++        self._publish_partial_tail(request, num_tokens)
++
++
+ class CircularBufferManager(FullAttentionManager):
+     """Claims the ring's single block per request; prefix caching disabled."""
+ 
+@@ -2076,6 +2312,9 @@ class MambaManager(SingleTypeKVCacheManager):
+         # to the prompt chunk being computed -- during decode the target is the
+         # running state block, mutated in place, which equals what its key
+         # promises only after that step's forward.
++        if (num_tokens == getattr(request, "_shared_branch_boundary", 0)
++                and request.num_computed_tokens < num_tokens < request.num_prompt_tokens):
++            latest_prompt_hash_boundary = num_tokens
+         if num_tokens != latest_prompt_hash_boundary and not (
+             self.shared_prefix_checkpoint
+             and num_tokens == request.shared_prefix_boundary
+diff --git a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+index 94c57c1968c3be29078c862cd5c5d0fbcd1c9928..7320eec7676b86185f7cb8d9de6658320724862f 100644
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -92,7 +92,7 @@ class MambaHybridModelState(DefaultModelState):
+         # columns and the running state_idx are kept GPU-resident.
+         self._align_mode = self.cache_config.mamba_cache_mode == "align"
+         self.recoverssm = (
+-            RecoverSSMState() if self.cache_config.use_kda_recoverssm else None
++            RecoverSSMState() if self.cache_config.use_recoverssm else None
+         )
+         if self._align_mode:
+             self._mamba_state_idx_gpu = torch.zeros(
+diff --git a/vllm/v1/worker/gpu/model_states/recoverssm.py b/vllm/v1/worker/gpu/model_states/recoverssm.py
+index 985f29079814358243bf97344989856c2db6746e..3cfbecea26692492c38db7bbc25451a207e92a8a 100644
+--- a/vllm/v1/worker/gpu/model_states/recoverssm.py
++++ b/vllm/v1/worker/gpu/model_states/recoverssm.py
+@@ -16,6 +16,11 @@ class RecoverSSMState:
+     def __init__(self) -> None:
+         self._step: tuple[RecoverSSMMetadata, ...] | None = None
+ 
++    def reset(self) -> None:
++        """Drop the recorded step. Its metadata holds the commit contexts, which
++        reference the KV cache tensors they were built for."""
++        self._step = None
++
+     def record_step(
+         self,
+         attn_metadata: dict[str, Any],
+@@ -91,6 +96,8 @@ def _postprocess_recoverssm_align_kernel(
+         return
+     num_sampled = tl.load(num_sampled_ptr + batch_idx)
+     num_computed = tl.load(num_computed_ptr + batch_idx)
++    # Match the commit plan: the running state lives in the block holding the
++    # last computed token, so the next step migrates it across a boundary.
+     tl.store(
+         state_idx_ptr + req_state_idx,
+         tl.minimum(

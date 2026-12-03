@@ -30,10 +30,14 @@ CORE_REQUIRED = {
     "vllm/entrypoints/__init__.py", "vllm/entrypoints/cli/__init__.py",
     "vllm/engine/__init__.py", "vllm/engine/arg_utils.py",
     "vllm/_C_stable_libtorch.pyd", "vllm/_moe_C_stable_libtorch.pyd",
+    "vllm/models/qwen4_exp/nvidia/mtp.py", "vllm/v1/engine/core.py",
 }
 RTX_SPARK_REQUIRED = {
     RTX_SPARK + name for name in (
         "__init__.py", "version.py", "manifest.json", "plugin.py", "optimizations/__init__.py",
+        "dual_cohort.py", "shared_prefix.py", "closed_chat.py", "chat_boundary.py", "cache_affinity.py",
+        "inactive_swa.py", "ingress_handoff.py", "frontend_routing_hint.py", "qsa_workspace.py",
+        "runtime/qwen_dual_cache.py",
         "runtime/__init__.py", "runtime/bootstrap.py", "runtime/check.py", "runtime/vllm/__init__.py",
         "runtime/ple/__init__.py", "kernels/__init__.py", "kernels/providers.py", "kernels/csf/__init__.py",
         "kernels/cute/__init__.py", "kernels/cute/assets.py", "kernels/cute/b12x_aot.py",
@@ -47,6 +51,15 @@ RTX_SPARK_REQUIRED = {
         "recipes/__init__.py", "recipes/qwen3_8_flash_next/__init__.py", "recipes/qwen3_8_flash_next/helpers/__init__.py",
         "recipes/qwen3_8_flash_next/helpers/mbx_marlin_csf.py", "recipes/qwen3_8_flash_next/helpers/mbx_loader.py",
         "recipes/qwen3_8_flash_next/helpers/mbx_depth.py", "recipes/qwen3_8_flash_next/helpers/native_sampling.py",
+        "recipes/qwen3_8_flash_next/verification_budget.py", "recipes/qwen3_8_flash_next/confidence_budget.py",
+        "recipes/qwen3_8_flash_next/dflash_query.py", "kernels/dflash2/json_draft_lex.py", "kernels/dflash2/json_draft_gpu.py",
+        "recipes/qwen3_8_flash_next/dflash_fp8_linears.py", "recipes/qwen3_8_flash_next/draft_fp8_projection.py",
+        "recipes/qwen3_8_flash_next/mxfp8_output.py", "recipes/qwen3_8_flash_next/weight_updates.py",
+        "recipes/qwen3_8_flash_next/nvfp4_attn_input.py",
+        "recipes/qwen3_8_flash_next/lossless_head.py", "recipes/qwen3_8_flash_next/head_codec.py",
+        "recipes/qwen3_8_flash_next/head_fingerprint.py",
+        "recipes/qwen3_8_flash_next/masked_head.py",
+        "kernels/sampling/greedy.py",
         "recipes/qwen3_8_flash_next/helpers/mbx_draft_head2.py", "recipes/qwen3_8_flash_next/helpers/mbx_ple_ckpt.py",
         "recipes/qwen3_8_flash_next/helpers/mbx_opt_quant.py", "recipes/qwen3_8_flash_next/helpers/loader_core.py",
         "recipes/qwen3_8_flash_next/helpers/csf_codec.py", "recipes/qwen3_8_flash_next/helpers/vllm_fp8_hybrid.py",
@@ -56,7 +69,7 @@ RTX_SPARK_REQUIRED = {
         "vendor/llguidance/__init__.py", "vendor/llguidance/_lib.pyd",
     )
 }
-NATIVE_REQUIRED = {"csf_host", "csf_cubin", "ple_nvme", "ple_async", "depth", "sampling"}
+NATIVE_REQUIRED = {"csf_host", "csf_cubin", "csf_decode", "ple_nvme", "ple_async", "depth", "sampling", "lossless_head", "head_fingerprint"}
 
 
 class WheelError(ValueError):
@@ -130,14 +143,17 @@ def _asset_manifests(archive, names):
     return {"native_assets": len(native["files"]), "kernel_assets": len(kernel["files"])}
 
 
-def _called_import(archive, member, module, function):
+def _called_import(archive, member, module, function, *, method=None):
     tree = ast.parse(archive.read(member), filename=member)
     aliases = {alias.asname or alias.name for node in ast.walk(tree)
                if isinstance(node, ast.ImportFrom) and node.module == module and node.level == 0
                for alias in node.names if alias.name == function}
-    check(aliases and any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                          and node.func.id in aliases for node in ast.walk(tree)),
-          f"Missing RTX Spark hook {module}.{function} in {member}")
+    callees = [node.func for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    if method is not None:
+        callees = [func.value for func in callees if isinstance(func, ast.Attribute) and func.attr == method]
+    hook = f"{module}.{function}" + (f".{method}" if method else "")
+    check(any(isinstance(func, ast.Name) and func.id in aliases for func in callees),
+          f"Missing RTX Spark hook {hook} in {member}")
 
 
 def _integration(archive, names, prefix, requirements, expected_torch):
@@ -166,6 +182,10 @@ def _integration(archive, names, prefix, requirements, expected_torch):
                   and "vllm._spark" not in value,
                   "Legacy companion plugin or entrypoint in standalone wheel")
     _called_import(archive, "vllm/__init__.py", "vllm._rtx_spark.runtime.bootstrap", "initialize")
+    _called_import(archive, "vllm/models/qwen4_exp/nvidia/mtp.py",
+                   "vllm._rtx_spark.recipes.qwen3_8_flash_next.helpers.mbx_draft_head2", "logits")
+    for module, method in (("shared_prefix", "mark"), ("dual_cohort", "switch_before_admission")):
+        _called_import(archive, "vllm/v1/engine/core.py", "vllm._rtx_spark", module, method=method)
     for function in ("prepare_engine_args", "configure_engine"):
         _called_import(archive, "vllm/engine/arg_utils.py", "vllm._rtx_spark.runtime", function)
 
@@ -286,7 +306,8 @@ def validate_release(paths):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("wheels", nargs="*", type=Path)
-    parser.add_argument("--directory", type=Path, default=Path(__file__).resolve().parents[1] / "dist")
+    parser.add_argument("--directory", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "dist" / _VERSION["PROJECT_VERSION"])
     parser.add_argument("--json", type=Path, help="Write a new validation receipt")
     args = parser.parse_args()
     try:

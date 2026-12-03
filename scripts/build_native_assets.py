@@ -115,42 +115,58 @@ def build(args):
 
     produced = {}
     chosen = set(args.components.split(","))
-    unknown = chosen - {"ple", "depth", "csf", "sampling", "hc_upmix", "tiktoken", "llguidance"}
+    unknown = chosen - {"ple", "depth", "csf", "csf_decode", "sampling", "hc_upmix", "lossless_head", "head_fingerprint", "tiktoken", "llguidance"}
     if unknown:
         raise ValueError("Unknown components: " + ",".join(sorted(unknown)))
     for component, source, file, key in (
-        ("ple", "ple/native/nvme.cpp", "mbx_ple_nvme.dll", "ple_nvme"),
-        ("ple", "ple/native/async.cpp", "mbx_ple_async.dll", "ple_async"),
-        ("depth", "depth/mbx_mtp.cpp", "mbx_mtp.dll", "depth"),
+        ("ple", "runtime/ple/native/nvme.cpp", "mbx_ple_nvme.dll", "ple_nvme"),
+        ("ple", "runtime/ple/native/async.cpp", "mbx_ple_async.dll", "ple_async"),
+        ("depth", "runtime/depth/mbx_mtp.cpp", "mbx_mtp.dll", "depth"),
+        ("csf_decode", "kernels/csf/decode_checkpoint.cpp", "rtx_csf_decode.dll", "csf_decode"),
     ):
         if component not in chosen:
             continue
         destination = output / file
         command = [compiler, "/nologo", "/std:c++20", "/EHsc", "/O2", "/W4", "/LD",
-                   "/Fo" + str(output / (key + ".obj")), str(ROOT / "src/runtime" / source),
+                   "/Fo" + str(output / (key + ".obj")), str(ROOT / "src" / source),
                    "/link", "/MACHINE:ARM64", "/INCREMENTAL:NO", "/OUT:" + str(destination)]
+        if key in {"ple_nvme", "csf_decode"}:
+            command.insert(1, "/Brepro")
+            command.append("/Brepro")
         if component == "depth":
             command.insert(6, "/fp:strict")
         run(command, key)
         produced[key] = destination
     cuda = args.cuda_root.resolve()
-    if "hc_upmix" in chosen:
-        source = ROOT / "src/kernels/hc_upmix/native/hc_upmix.cu"
-        obj = output / "hc_upmix.obj"
-        flags = ["-std=c++17", "-O3", "-use_fast_math", "-gencode=arch=compute_121,code=sm_121",
+    for component, relative, target, extra_flags, prefix in (
+        ("hc_upmix", "hc_upmix/native/hc_upmix.cu", "compute_121,code=sm_121", ["-use_fast_math"], "rtx_hc_upmix"),
+        ("lossless_head", "lossless_head/lossless_bf16_head.cu", "compute_121a,code=sm_121a", [], "rtx_lossless_head"),
+        ("head_fingerprint", "head_fingerprint/sha256_leaves.cu", "compute_121a,code=sm_121a", [], "rtx_head_fingerprint"),
+    ):
+        if component not in chosen:
+            continue
+        source = ROOT / "src/kernels" / relative
+        obj = output / (component + ".obj")
+        label = component.replace("_", "-")
+        flags = ["-std=c++17", "-O3", *extra_flags, "-gencode=arch=" + target,
                  "-Xcompiler", "/MD,/EHsc,/bigobj,/Zc:__cplusplus,/Zc:preprocessor",
                  "-ccbin", str(Path(compiler).parent)]
-        run([str(cuda / "bin/nvcc.exe"), *flags, "-c", str(source), "-o", str(obj)], "hc-upmix-compile")
-        destination = output / "rtx_hc_upmix.dll"
+        run([str(cuda / "bin/nvcc.exe"), *flags, "-c", str(source), "-o", str(obj)], label + "-compile")
+        destination = output / (prefix + ".dll")
         run([shutil.which("link"), "/nologo", "/DLL", "/MACHINE:ARM64", "/INCREMENTAL:NO",
-             "/OUT:" + str(destination), "/IMPLIB:" + str(output / "hc_upmix.lib"), str(obj),
-             str(cuda / "lib/arm64/cudart.lib")], "hc-upmix-link")
-        run([shutil.which("dumpbin"), "/exports", str(destination)], "hc-upmix-exports")
-        exports = (output / "hc-upmix-exports.log").read_text(encoding="utf-8")
-        names = set(re.findall(r"^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(rtx_hc_\S+)", exports, re.M))
-        if names != {"rtx_hc_upmix_abi", "rtx_hc_upmix_bf16"}:
-            raise RuntimeError("Unexpected HC native ABI exports")
-        produced["hc_upmix"] = destination
+             "/OUT:" + str(destination), "/IMPLIB:" + str(output / (component + ".lib")), str(obj),
+             str(cuda / "lib/arm64/cudart.lib")], label + "-link")
+        run([shutil.which("dumpbin"), "/exports", str(destination)], label + "-exports")
+        exports = (output / (label + "-exports.log")).read_text(encoding="utf-8")
+        names = set(re.findall(r"^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(rtx_\S+)", exports, re.M))
+        expected_exports = {prefix + "_abi", prefix + "_bf16"}
+        if component == "head_fingerprint":
+            expected_exports = {prefix + "_abi", prefix + "_leaves"}
+        if component == "lossless_head":
+            expected_exports.add("rtx_lossless_head_masked")
+        if names != expected_exports:
+            raise RuntimeError("Unexpected native ABI exports for " + component)
+        produced[component] = destination
     if "csf" in chosen:
         target = output / "csf"
         torch = package_path("torch")
@@ -257,7 +273,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cuda-root", type=Path, default=Path(os.environ.get("CUDA_PATH", "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.4")))
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--components", default="ple,depth,csf,sampling,hc_upmix,tiktoken,llguidance")
+    parser.add_argument("--components", default="ple,depth,csf,csf_decode,sampling,hc_upmix,lossless_head,head_fingerprint,tiktoken,llguidance")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--install", action="store_true", help="Copy new DLLs into package resources and update its manifest")
     build(parser.parse_args())

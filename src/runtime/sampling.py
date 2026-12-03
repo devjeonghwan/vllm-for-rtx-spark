@@ -1,6 +1,30 @@
-"""Fuse the ordinary top-k verifier's FP32 logits buffer when it is unobserved."""
+"""Dispatch opt-in greedy verification and fused probabilistic top-k verification."""
+
+import os
 
 import numpy as np
+
+
+def _single_greedy(owner, logits, idx, draft_logits, draft_ids):
+    """Only the unpadded, single-request layout has one implicit bonus row at its end."""
+    sampler = owner.sampler
+    return (
+        len(idx) == 1
+        and not owner.enable_adaptive_verification
+        and owner.synthetic_conditional_rates is None
+        and owner.watermark_key is None
+        and not sampler.return_sampling_mask
+        and getattr(sampler, "trace_replay_state", None) is None
+        and sampler.logprobs_mode not in ("processed_logits", "processed_logprobs")
+        and sampler.sampling_states.num_logprobs[idx[0]] == -1
+        and sampler.sampling_states.temperature.np[idx[0]] == 0
+        and logits.device.type == "cuda" and logits.ndim == 2 and logits.stride(-1) == 1
+        and str(logits.dtype) in ("torch.float16", "torch.bfloat16", "torch.float32")
+        and 1 <= logits.shape[0] <= owner.num_speculative_steps + 1 <= 32
+        and 0 < logits.shape[1] <= 262144
+        and draft_ids.ndim == 1 and draft_ids.shape[0] == logits.shape[0] and draft_ids.stride(0) == 1
+        and (draft_logits is None or draft_logits.shape[-1] == logits.shape[-1])
+    )
 
 
 def eligible(owner, logits, idx):
@@ -71,12 +95,22 @@ def try_verify(
     seq_lens_upper_bound_np,
     verify_draft_sampled,
 ):
-    """Return the fused result, or None so the original verifier runs unchanged.
+    """Return the verified prefix or defer to the stock verifier for this chunk.
 
-    Kernels import on the first supported call, after normal worker startup.
-    The mask is a local tensor produced and consumed on the current CUDA stream.
-    Qrita's original FP32 search scratch remains owned by its existing cache.
+    Kernel modules load on the first supported call, after worker startup.
     """
+    if os.environ.get("MBX_GREEDY_VERIFY") == "1" and _single_greedy(
+        owner, logits, idx_mapping_np, draft_logits, verify_draft_sampled
+    ):
+        from ..kernels.sampling.greedy import verify
+
+        # Includes min_tokens / banned EOS, penalties and any custom logit processors.
+        processed = owner.sampler.apply_sampling_params(
+            logits, expanded_idx_mapping, idx_mapping, idx_mapping_np, pos, draft_sampled,
+            expanded_local_pos, seq_lens_upper_bound_np,
+        )
+        sampled, count = verify(processed, verify_draft_sampled, owner.num_speculative_steps)
+        return processed, sampled, count
     if not eligible(owner, logits, idx_mapping_np)[0]:
         return None
     from ..kernels.sampling import make_filter, masked_rejection

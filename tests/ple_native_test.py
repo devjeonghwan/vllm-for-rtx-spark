@@ -163,6 +163,24 @@ class PleNativeTests(unittest.TestCase):
         self.read(second, [2052, 42, 0])
         self.close(second)
 
+    def test_buffered_and_direct_descriptors_read_the_same_immutable_pages(self):
+        with patch.dict(os.environ, MBX_PLE_NVME_BUFFERED="1"):
+            buffered = self.fixture(name="read-modes.flat")
+        with patch.dict(os.environ, MBX_PLE_NVME_BUFFERED="0"):
+            direct = dict(buffered)
+            direct["fd"] = self.library.mbx_t_fd(str(buffered["path"]).encode("utf-8"))
+            self.assertGreater(direct["fd"], 0)
+            self.descriptors.add(direct["fd"])
+            # The second native lane is opened lazily for 512 or more rows.
+            # Exercise it after the environment has changed since buffered open.
+            order = [2052, 0, 41, 42] * 129
+            for fixture in (buffered, direct):
+                self.read(fixture, order)
+                self.read(fixture, reversed(order))
+        self.assertEqual(self.library.mbx_t_close(direct["fd"]), 0)
+        self.descriptors.remove(direct["fd"])
+        self.close(buffered)
+
 
 class PleCompletionBoundaryTests(unittest.TestCase):
     """No Torch, native DLL, CUDA, or OS I/O execution is required here."""
@@ -180,7 +198,7 @@ class PleCompletionBoundaryTests(unittest.TestCase):
         vLLM/Torch is unnecessary. The appended publish sentinel represents the
         output assignment that follows each guard in the patched method.
         """
-        patch_text = (ROOT / "patches/vllm/0003-recipe-runtime.patch").read_text(encoding="utf-8")
+        patch_text = (ROOT / "patches/vllm/0002-windows-platform-and-runtime.patch").read_text(encoding="utf-8")
         fragments = []
         for relative, event in (("vllm/v1/worker/gpu/async_utils.py", "copy_event"),
                                 ("vllm/v1/worker/gpu_model_runner.py", "async_copy_ready_event")):

@@ -79,16 +79,20 @@ def export(inputs, conv_state, token_indices, query_start_loc, checkpoint, state
     )
 
 
-def prefill_rows(m, use_spec_decode: bool, num_decode_draft_tokens_cpu) -> list[int]:
-    """The batch rows the PLE prefill conv runs, in its order: non-spec rows with query_len > 1 (the builder's own
-    spec mask and decode/prefill split, ascending request order = the order of state_indices_p / query_start_loc_p)."""
-    qlens = m.query_start_loc_cpu.diff().tolist()
-    spec = [False] * m.num_reqs
-    if use_spec_decode and num_decode_draft_tokens_cpu is not None:
-        cand = (num_decode_draft_tokens_cpu[: m.num_reqs] >= 0).tolist()
-        if any(cand):
-            spec = cand
-    return [i for i in range(m.num_reqs) if not spec[i] and qlens[i] > 1]
+def prefill_rows(m, meta, num_decode_draft_tokens_cpu) -> list[int]:
+    """Return source request rows in the same order as query_start_loc_p."""
+    if meta.num_spec_decodes == 0:
+        # BaseMambaAttentionMetadataBuilder splits the ordered requests at
+        # num_decodes. Its prefill suffix can contain a one-token first chunk
+        # with no prior convolution state, or padding after a real prefill.
+        return list(range(meta.num_decodes, m.num_reqs))
+
+    # With live speculative rows, the PLE builder instead gathers non-spec
+    # multi-token requests in their original order, skipping padding.
+    query_lengths = m.query_start_loc_cpu.diff().tolist()
+    draft_counts = num_decode_draft_tokens_cpu[: m.num_reqs].tolist()
+    return [row for row, (length, drafts) in enumerate(zip(query_lengths, draft_counts, strict=True))
+            if drafts < 0 and length > 1]
 
 
 def attach(builder, meta, m, num_decode_draft_tokens_cpu):
@@ -96,7 +100,7 @@ def attach(builder, meta, m, num_decode_draft_tokens_cpu):
     ckb = getattr(builder, "_mbx_ckpt_builder", None)
     if ckb is None or getattr(meta, "num_prefills", 0) == 0:
         return meta
-    rows = prefill_rows(m, builder.use_spec_decode, num_decode_draft_tokens_cpu)
+    rows = prefill_rows(m, meta, num_decode_draft_tokens_cpu)
     if len(rows) != meta.num_prefills:
         raise RuntimeError(f"mbx ple checkpoint: {len(rows)} prefill rows vs metadata num_prefills {meta.num_prefills}")
     ck = ckb.build(m, rows)

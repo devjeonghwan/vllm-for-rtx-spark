@@ -1,0 +1,1884 @@
+diff --git a/vllm/model_executor/kernels/linear/__init__.py b/vllm/model_executor/kernels/linear/__init__.py
+index bb7adad164fc1c3493d7fa0476d52bf7b29661f6..3aba7f7dde1276754ece0569ee66f93e55bca57a 100644
+--- a/vllm/model_executor/kernels/linear/__init__.py
++++ b/vllm/model_executor/kernels/linear/__init__.py
+@@ -214,6 +214,9 @@ from vllm.model_executor.kernels.linear.scaled_mm.pytorch import (
+     PerTensorTorchFP8ScaledMMLinearKernel,
+     RowWiseTorchFP8ScaledMMLinearKernel,
+ )
++from vllm._rtx_spark.kernels.fp8_fused.vllm import (
++    RtxSparkFusedChannelWiseFP8ScaledMMLinearKernel,
++)
+ from vllm.model_executor.kernels.linear.scaled_mm.rocm import (
+     ROCmFP8ScaledMMLinearKernel,
+ )
+@@ -446,6 +449,7 @@ _POSSIBLE_FP8_KERNELS: dict[PlatformEnum, list[type[FP8ScaledMMLinearKernel]]] =
+         CutlassFP8ScaledMMLinearKernel,
+         B12xTensorFP8ScaledMMLinearKernel,
+         PerTensorTorchFP8ScaledMMLinearKernel,
++        RtxSparkFusedChannelWiseFP8ScaledMMLinearKernel,
+         ChannelWiseTorchFP8ScaledMMLinearKernel,
+         MarlinFP8ScaledMMLinearKernel,
+         HummingFP8ScaledMMLinearKernel,
+diff --git a/vllm/model_executor/kernels/linear/cute_dsl/skinny_gemm.py b/vllm/model_executor/kernels/linear/cute_dsl/skinny_gemm.py
+index e813fe2c5cdee668e1dd7846564e303d0b20e328..86e2fe793aa7a7904cdbbdf619b81eccee50b7ee 100644
+--- a/vllm/model_executor/kernels/linear/cute_dsl/skinny_gemm.py
++++ b/vllm/model_executor/kernels/linear/cute_dsl/skinny_gemm.py
+@@ -48,6 +48,9 @@ class ShapeDynamicSkinnyGemm:
+ 
+     @staticmethod
+     def is_available() -> bool:
++        from original_skinny_complete_aot import available as _windows_aot_available
++        if _windows_aot_available():
++            return True
+         global _cutedsl_available
+         if _cutedsl_available is not None:
+             return _cutedsl_available
+@@ -102,6 +105,10 @@ class ShapeDynamicSkinnyGemm:
+ 
+     @staticmethod
+     def _stream():
++        from original_skinny_complete_aot import available as _windows_aot_available
++        if _windows_aot_available():
++            from vllm.utils.torch_utils import current_stream
++            return current_stream().cuda_stream
+         from cuda.bindings.driver import CUstream
+ 
+         from vllm.utils.torch_utils import current_stream
+@@ -120,6 +127,10 @@ class ShapeDynamicSkinnyGemm:
+         config: SkinnyGemmConfig,
+         has_residual: bool,
+     ) -> None:
++        from original_skinny_complete_aot import available as _windows_aot_available, get_kernel as _windows_aot_kernel
++        if _windows_aot_available():
++            self._compiled[(dtype, config, has_residual)] = _windows_aot_kernel(dtype, config, has_residual, use_pdl=self._use_pdl())
++            return
+         import cutlass.cute as cute
+         from quack.compile_utils import make_fake_tensor
+ 
+diff --git a/vllm/model_executor/kernels/linear/mxfp8/b12x.py b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+index 48343f3d694b8fe2e5ea85e3e173c05f23b01c0d..247af75a49e2bb4746cc236a3da27dd10c70bd8d 100644
+--- a/vllm/model_executor/kernels/linear/mxfp8/b12x.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/b12x.py
+@@ -13,7 +13,7 @@ from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
+ from vllm.model_executor.utils import replace_parameter
+ from vllm.platforms import current_platform
+ from vllm.utils.b12x import B12xWarmupUnit, reuse_packed_weight_storage
+-from vllm.utils.b12x import (
++from original_b12x_aot import (
+     get_b12x_mxfp8_linear as _import_b12x_mxfp8,
+ )
+ from vllm.utils.torch_utils import current_stream
+@@ -21,6 +21,38 @@ from vllm.utils.torch_utils import current_stream
+ from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
+ 
+ 
++def _mbx_a16_kwargs() -> dict:
++    """MBX 48: pin the A16 route (and optionally its tile) so precision cannot drift.
++
++    b12x picks the route from its policy table (`_linear.py:1070` pops mode with default "auto").
++    The shipped GB10 profile has 10 blockscaled_precision leaves and not one of them is a Qwen MXFP8
++    GEMM, so resolution falls to `_heuristic` (`_policy.py:63-70`), which backfills a16 rows for
++    M in 1..8 only: `auto` is W8A16 at c=1 decode and the activation-quantized route at every
++    prefill and every batch above ~8 (`_a16.py:279-291`). MBX_MXFP8_A16=1 makes that a hard choice
++    instead of a silent flip — b12x raises rather than switching. MBX_MXFP8_A16_CONFIG="BN,BK,SPLIT"
++    additionally pins the A16 tile, which no profile leaf ever measured for these shapes (unset keeps
++    b12x's own default (64,64,1), `_a16.py:131-135`).
++    """
++    import os
++
++    if os.environ.get("MBX_MXFP8_A16", "0") != "1":
++        return {}
++    kwargs = {"mode": "a16"}
++    tile = os.environ.get("MBX_MXFP8_A16_CONFIG", "").strip()
++    if tile:
++        kwargs["_config"] = tuple(int(v) for v in tile.split(","))
++    if not getattr(_mbx_a16_kwargs, "_logged", False):
++        _mbx_a16_kwargs._logged = True
++        from vllm.logger import init_logger
++
++        init_logger(__name__).info(
++            "MBX 48: b12x MXFP8 pinned to %s (bf16 activations, E4M3 weights and UE8M0 scales as"
++            " shipped; never the activation-quantized route).",
++            kwargs,
++        )
++    return kwargs
++
++
+ def _apply_b12x_mxfp8_packed_linear(
+     layer: torch.nn.Module,
+     x: torch.Tensor,
+@@ -38,6 +70,7 @@ def _apply_b12x_mxfp8_packed_linear(
+         packed_weight,
+         bias=bias,
+         expected_m=max(1, int(input_2d.shape[0])),
++        **_mbx_a16_kwargs(),  # MBX 48
+     )
+     return output.view(*output_shape)
+ 
+@@ -64,7 +97,26 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
+ 
+     @classmethod
+     def can_implement(cls, c: Mxfp8LinearLayerConfig) -> tuple[bool, str | None]:
+-        del c
++        # MBX 48: was `return True, None`. The A16 TMA kernel needs K % 32 == 0 and N % 8 == 0
++        # (`_a16.py:149`), pack_mxfp8_linear_weight needs K a multiple of the MXFP8 block
++        # (`_linear.py:291-295`), and process_weights_after_loading asserts the weight is 2D (:75)
++        # — so a packed bmm layer or a shape outside those rules must decline here instead of
++        # raising inside weight loading, which aborts the boot. Every MXFP8 GEMM of the Qwen v5.3
++        # FP4-Local checkpoint passes (K in 2560/6144/640, all N%8==0, none packed bmm), so this is
++        # insurance: with the arm's linear_backend_per_quant={"mxfp8":"b12x"} the candidate list
++        # holds only this class and a decline is a named boot error; in the unfiltered walk the
++        # next candidate is EmulationMxfp8LinearKernel, not Marlin (linear/__init__.py:552-561).
++        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
++            MXFP8_BLOCK_SIZE,
++        )
++
++        if c.bmm_batch_size is not None:
++            return False, "b12x MXFP8 does not take packed bmm weights"
++        n, k = (int(v) for v in c.weight_shape)  # (out_features, in_features)
++        if k % MXFP8_BLOCK_SIZE:
++            return False, f"b12x MXFP8 needs K%{MXFP8_BLOCK_SIZE} == 0, got K={k}"
++        if k % 32 or n % 8:
++            return False, f"b12x MXFP8 A16 needs K%32 and N%8 == 0, got K={k} N={n}"
+         return True, None
+ 
+     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+@@ -127,6 +179,7 @@ class B12xMxfp8LinearKernel(Mxfp8LinearKernel):
+                     packed_weight,
+                     expected_m=max(1, int(tokens)),
+                     stream=current_stream().cuda_stream,
++                    **_mbx_a16_kwargs(),  # MBX 48: warm the route we will actually run
+                 )
+ 
+         return B12xWarmupUnit(
+diff --git a/vllm/model_executor/kernels/linear/mxfp8/flashinfer.py b/vllm/model_executor/kernels/linear/mxfp8/flashinfer.py
+index 889b260435a54bab230755407995623ed1eed154..4e0e7d704e97dfa5a95a13b7d72735d031bbb572 100644
+--- a/vllm/model_executor/kernels/linear/mxfp8/flashinfer.py
++++ b/vllm/model_executor/kernels/linear/mxfp8/flashinfer.py
+@@ -84,6 +84,8 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
+         layer.weight_scale = Parameter(
+             weight_scale_swizzled.contiguous(), requires_grad=False
+         )
++        _b = __import__("os").environ.get("MBX_MXFP8_FI_BACKEND", "cutlass")  # MBX 44
++        layer._mbx_fi_backend = "cutlass" if (_b == "b12x" and K % 128) else _b
+ 
+     def apply_weights(
+         self,
+@@ -115,7 +117,7 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
+             input_scale,
+             weight_scale,
+             out_dtype=out_dtype,
+-            backend="cutlass",
++            backend=getattr(layer, "_mbx_fi_backend", "cutlass"),  # MBX 44
+         )
+ 
+         if bias is not None:
+diff --git a/vllm/model_executor/kernels/linear/scaled_mm/b12x.py b/vllm/model_executor/kernels/linear/scaled_mm/b12x.py
+index 62e839c7291c23fc159647c80f6d4d8f40a1b953..388214f497b1c0b5eff5a12180311cbff8e29560 100644
+--- a/vllm/model_executor/kernels/linear/scaled_mm/b12x.py
++++ b/vllm/model_executor/kernels/linear/scaled_mm/b12x.py
+@@ -11,7 +11,11 @@ from vllm.model_executor.layers.quantization.utils.fp8_utils import (
+ from vllm.model_executor.layers.quantization.utils.quant_utils import GroupShape
+ from vllm.model_executor.utils import replace_parameter
+ from vllm.platforms import current_platform
+-from vllm.utils.b12x import B12xWarmupUnit, reuse_packed_weight_storage
++from vllm.utils.b12x import (
++    B12xWarmupUnit,
++    check_b12x_backend_support,
++    reuse_packed_weight_storage,
++)
+ from vllm.utils.b12x import (
+     get_b12x_blockscaled as _import_b12x_blockscaled,
+ )
+@@ -62,9 +66,7 @@ class B12xFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+         blockscaled = _import_b12x_blockscaled()
+         if blockscaled is None:
+             return False, "Install the B12X backend with `pip install vllm[b12x]`"
+-        if not blockscaled.is_supported():
+-            return False, "B12X regular block-FP8 GEMM is not supported"
+-        return True, None
++        return check_b12x_backend_support(blockscaled, name="regular block-FP8 GEMM")
+ 
+     @classmethod
+     def can_implement(
+@@ -212,9 +214,7 @@ class B12xTensorFP8ScaledMMLinearKernel(FP8ScaledMMLinearKernel):
+         tensor_fp8 = _import_b12x_tensor_fp8()
+         if tensor_fp8 is None:
+             return False, "Install the B12X backend with `pip install vllm[b12x]`"
+-        if not tensor_fp8.is_supported():
+-            return False, "b12x.gemm.tensor_fp8_linear is not supported"
+-        return True, None
++        return check_b12x_backend_support(tensor_fp8, name="tensor-FP8 linear")
+ 
+     @classmethod
+     def can_implement(
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index 04541212fe0e15a4b3f0ca3870d9cd64eed78c78..196c2a045f98b919f45a0b8778f4a31efbaae994 100644
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -4,6 +4,7 @@
+ 
+ from collections.abc import Callable
+ from functools import cache
++import sys
+ 
+ import torch
+ import torch.nn.functional as F
+@@ -33,6 +34,9 @@ def _flashinfer_topk() -> Callable[..., tuple[torch.Tensor, torch.Tensor]] | Non
+     The top-k spans the vocabulary, where the radix kernel is about twice
+     torch.topk.
+     """
++    # Windows DFlash2: FI radix top-k requires unsupported JIT.
++    if sys.platform == "win32":
++        return None
+     if not current_platform.is_cuda():
+         return None
+     if not has_flashinfer():
+diff --git a/vllm/model_executor/layers/quantization/auto_gptq.py b/vllm/model_executor/layers/quantization/auto_gptq.py
+index 37260ac5c84f80ce126e4a38732e5059ba610d23..d8bcb1fd34d9f0d4597bd1ebceab129f0aba6a5f 100644
+--- a/vllm/model_executor/layers/quantization/auto_gptq.py
++++ b/vllm/model_executor/layers/quantization/auto_gptq.py
+@@ -781,3 +781,8 @@ class AutoGPTQMoEMethod(FusedMoEMethodBase):
+             routed_scaling_factor=layer.routed_scaling_factor,
+             routing_sink=layer.routing_sink,
+         )
++
++
++# --- MBX 27: fp8 hybrid (VLLM_FP8_HYBRID=1) ---
++from vllm._rtx_spark.recipes.qwen3_8_flash_next.helpers.vllm_fp8_hybrid import apply as _mbx_fp8_hybrid_apply
++_mbx_fp8_hybrid_apply()
+diff --git a/vllm/model_executor/layers/quantization/utils/marlin_utils_fp4.py b/vllm/model_executor/layers/quantization/utils/marlin_utils_fp4.py
+index 7fb5621f2f9b56c45474302b38dd93c40ad1ca24..8b184413791f95632e8bbf77a77142b8431a72dc 100644
+--- a/vllm/model_executor/layers/quantization/utils/marlin_utils_fp4.py
++++ b/vllm/model_executor/layers/quantization/utils/marlin_utils_fp4.py
+@@ -766,3 +766,12 @@ def rand_marlin_weight_mxfp4_like(weight, group_size, input_dtype=None):
+     marlin_scales = mxfp4_marlin_process_scales(marlin_scales, input_dtype=input_dtype)
+ 
+     return weight_ref.T, marlin_qweight, marlin_scales.to(torch.float8_e8m0fnu)
++
++
++# mbx patch 38
++import sys as _mbx_sys
++import os as _mbx_os
++
++if not (_mbx_sys.platform == "win32" and _mbx_os.environ.get("MBX_MARLIN_CSF") == "0"):
++    from vllm._rtx_spark.recipes.qwen3_8_flash_next.helpers import mbx_marlin_csf as _mbx_csf
++    _mbx_csf.install(_mbx_sys.modules[__name__])
+diff --git a/vllm/model_executor/layers/rotary_embedding/mrope.py b/vllm/model_executor/layers/rotary_embedding/mrope.py
+index 9bcc5a95e16d793ecef0a303da2d18a95d0632ce..1296b6328a62beac694a8371867b2ffe792e789a 100644
+--- a/vllm/model_executor/layers/rotary_embedding/mrope.py
++++ b/vllm/model_executor/layers/rotary_embedding/mrope.py
+@@ -326,6 +326,8 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
+         attention_factor: float | None = None,
+         truncate: bool = True,
+     ) -> None:
++        # Cache extent may exceed the training context; YaRN frequencies must not.
++        self.original_max_position_embeddings = max_position_embeddings
+         self.scaling_factor = scaling_factor
+         self.beta_fast = beta_fast
+         self.beta_slow = beta_slow
+@@ -348,7 +350,17 @@ class MRotaryEmbedding(RotaryEmbeddingBase):
+         # the input video. We enlarge max_position_embeddings to 4 times to get
+         # a larger the cos and sin cache. Models whose positions never exceed
+         # the token count pass `positions_factor=1`.
+-        self.cache_max_position_num = max_position_embeddings * positions_factor
++        served_window = 0  # MBX 46: vllm#62409
++        try:
++            from vllm.config import get_current_vllm_config
++
++            vllm_config = get_current_vllm_config()
++            spec = vllm_config.speculative_config
++            model_config = (spec and spec.target_model_config) or vllm_config.model_config
++            served_window = int(model_config.max_model_len or 0)
++        except Exception:
++            pass
++        self.cache_max_position_num = max(max_position_embeddings * positions_factor, served_window)
+         super().__init__(
+             head_size,
+             rotary_dim,
+diff --git a/vllm/model_executor/layers/rotary_embedding/yarn_scaling_rope.py b/vllm/model_executor/layers/rotary_embedding/yarn_scaling_rope.py
+index 01fbf0b2c5c209998130b75e60b6a647d0cd436f..87e0eb5e4409c3f4ec3804b52df5592270092303 100644
+--- a/vllm/model_executor/layers/rotary_embedding/yarn_scaling_rope.py
++++ b/vllm/model_executor/layers/rotary_embedding/yarn_scaling_rope.py
+@@ -60,7 +60,7 @@ class YaRNScalingRotaryEmbedding(RotaryEmbedding):
+             self.beta_slow,
+             self.rotary_dim,
+             self.base,
+-            self.max_position_embeddings,
++            getattr(self, "original_max_position_embeddings", self.max_position_embeddings),
+             self.truncate,
+         )
+         # Get n-d rotational scaling corrected for extrapolation
+diff --git a/vllm/model_executor/model_loader/__init__.py b/vllm/model_executor/model_loader/__init__.py
+index 226caebe1cd49fac95d9f66ec14e4c7aab71f9c8..8e6fc545eaaf0b7abda1c74ccb5f7ffaf721f2c3 100644
+--- a/vllm/model_executor/model_loader/__init__.py
++++ b/vllm/model_executor/model_loader/__init__.py
+@@ -159,3 +159,9 @@ __all__ = [
+     "ShardedStateLoader",
+     "TensorizerLoader",
+ ]
++
++
++try:  # MBX loader hook
++    from vllm._rtx_spark.recipes.qwen3_8_flash_next.helpers import mbx_loader as _mbx_loader  # noqa: F401
++except ImportError:
++    pass
+diff --git a/vllm/model_executor/model_loader/reload/inplace.py b/vllm/model_executor/model_loader/reload/inplace.py
+index dfe11ed4e7458bd9f3a914c9c86e1a2df2294faf..49bebb0afb65a54a1a059e7972bd8e9b898e6e3c 100644
+--- a/vllm/model_executor/model_loader/reload/inplace.py
++++ b/vllm/model_executor/model_loader/reload/inplace.py
+@@ -52,6 +52,9 @@ def reload_weights(
+             processed into kernel format (repacking, renaming, etc.)
+ 
+     """
++    from vllm._rtx_spark.recipes.qwen3_8_flash_next.weight_updates import require_live_update_support
++
++    require_live_update_support(model)
+     # TODO(@kylesayrs): generalize to all runners and loaders
+     # argument validation
+     if weights_iterator is None and not is_checkpoint_format:
+diff --git a/vllm/model_executor/models/interfaces.py b/vllm/model_executor/models/interfaces.py
+index 4dc67ff34d27a39c3f9da8e737a0b454af00a5c3..ec556ce8cdbaebba94825df2de1b71979101474e 100644
+--- a/vllm/model_executor/models/interfaces.py
++++ b/vllm/model_executor/models/interfaces.py
+@@ -87,6 +87,7 @@ MambaStateShapes: TypeAlias = (
+     | tuple[tuple[int, int, int]]
+     | tuple[tuple[int, int], tuple[int, int]]
+     | tuple[tuple[int, int], tuple[int, int, int]]
++    | tuple[tuple[int, int], tuple[int, int, int], tuple[int, int, int]]
+     | tuple[
+         tuple[int, int],
+         tuple[int, int, int],
+diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
+index 44b7865daaa6286baabbe5bb0968fa3ac6a58b37..fe1718624078bb697bf30563cf7b0e5f7cd544fb 100644
+--- a/vllm/model_executor/models/qwen3_dflash.py
++++ b/vllm/model_executor/models/qwen3_dflash.py
+@@ -443,6 +443,7 @@ class DFlashQwen3Model(nn.Module):
+         assert speculative_config is not None
+         self.config = speculative_config.draft_model_config.hf_config
+         self.vocab_size = self.config.vocab_size
++        self._dflash2_kv_capacity = int(vllm_config.scheduler_config.max_num_batched_tokens)
+         self.quant_config = get_draft_quant_config(vllm_config)
+         _add_global_draft_layer_exclusions(
+             self.quant_config, start_layer_id, self.config.num_hidden_layers
+@@ -595,6 +596,8 @@ class DFlashQwen3Model(nn.Module):
+ 
+         # References to inner Attention layers for direct cache writes
+         self._attn_layers = [layer.self_attn.attn for layer in self.layers]
++        from vllm._rtx_spark.kernels.dflash2.kv_fusion import prepare_if_supported
++        prepare_if_supported(self, self._dflash2_kv_capacity)
+ 
+     def _project_context_kv(
+         self,
+@@ -654,6 +657,12 @@ class DFlashQwen3Model(nn.Module):
+         context_positions: torch.Tensor,
+         context_slot_mapping: torch.Tensor | list[torch.Tensor | None] | None = None,
+     ) -> None:
++        from vllm._rtx_spark.kernels.dflash2.kv_fusion import can_materialize, precompute_and_store
++
++        if can_materialize(self, context_states, context_positions):
++            precompute_and_store(self, context_states, context_positions, context_slot_mapping)
++            return
++
+         """Precompute K/V for context states write them into each layer's KV cache.
+ 
+         Input context states are projected to K/V, normed, and have RoPE applied.
+diff --git a/vllm/model_executor/warmup/b12x_warmup.py b/vllm/model_executor/warmup/b12x_warmup.py
+index ae645ea0a5c60aa75417945b5a9eaae6ad3f13e6..7afb8798a3bcd5b7580929a61aa9fbfce9d04bd7 100644
+--- a/vllm/model_executor/warmup/b12x_warmup.py
++++ b/vllm/model_executor/warmup/b12x_warmup.py
+@@ -76,12 +76,32 @@ def b12x_warmup(worker: "Worker", cudagraph_capture_sizes: list[int]) -> None:
+         max_tokens=max_tokens,
+         cudagraph_capture_sizes=serving_sizes,
+     )
+-    units = _collect_warmup_units(
+-        worker.get_model(),
+-        token_counts,
+-        output_dtype,
+-    )
+-    for name, count in _compile_warmup_units(units).items():
++    # MBX 48: an MXFP8 drafter would compile its first signature inside CUDA-graph capture, where
++    # resolve_precision refuses to run (`_policy.py:90-91`). FP4-Local's MTP ships bf16 projections
++    # and NVFP4 experts (qwen-v5.3.md rows 23/24), so with the env unset — and even with it set, on
++    # this checkpoint — this walks exactly the one model it walks today. Defensive on purpose: if
++    # this build names the speculator's module differently we collect nothing and carry on rather
++    # than fail the boot over an optimisation.
++    import os
++
++    models = [worker.get_model()]
++    if os.environ.get("MBX_B12X_WARM_DRAFTER", "0") == "1":
++        for holder in (worker, getattr(worker, "model_runner", None)):
++            drafter_model = getattr(getattr(holder, "drafter", None), "model", None)
++            if drafter_model is not None and all(drafter_model is not m for m in models):
++                models.append(drafter_model)
++    warmup_units: dict = {}
++    for model in models:
++        try:
++            for unit in _collect_warmup_units(model, token_counts, output_dtype):
++                warmup_units.setdefault(unit.key, unit)
++        except Exception as exc:  # warm-up is an optimisation, never a boot failure
++            logger.info_once(
++                "b12x warm-up: skipped a model's units (%s: %s)",
++                type(exc).__name__,
++                exc,
++            )
++    for name, count in _compile_warmup_units(warmup_units.values()).items():
+         logger.info_once(
+             "Warmed up %d b12x %s kernel signature(s).",
+             count,
+diff --git a/vllm/models/qwen4_exp/common/ngram_embedding.py b/vllm/models/qwen4_exp/common/ngram_embedding.py
+index 85a382c5ec678760f544707c4e41aaca92654479..07ab81bb653e432084b9265bd8d59469fb1ac930 100644
+--- a/vllm/models/qwen4_exp/common/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/common/ngram_embedding.py
+@@ -178,6 +178,10 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
+         embedding_dtype: str | None = None,
+     ) -> "Qwen4ExpPLEEmbeddingMethod":
+         """Select the concrete PLE embedding format for a layer."""
++        if str(embedding_dtype).lower() == "nvfp4" or _mbx_ple_nvfp4_cfg():  # MBX NVFP4 PLE
++            return _MbxPLENvfp4EmbeddingMethod()
++        if _mbx_ple_fp8_dir():  # MBX 28: fp8 table from its own folder
++            return _MbxPLEFp8DiskMethod()
+         if embedding_dtype == "float8_e4m3fn":
+             return Qwen4ExpPLEFp8EmbeddingMethod()
+         if quant_config is None:
+@@ -609,3 +613,663 @@ class Qwen4ExpPLEPinnedHostEmbedding(Qwen4ExpPLEEmbedding):
+             "Pinned-host PLE embedding requires "
+             "start_prefetch() and finalize_prefetch()."
+         )
++
++
++# ---- MBX: GPU-resident NVFP4 PLE table (vLLM 0.32, qwen4_exp) -------------------------------------------
++import os as _mbx_os
++
++
++def _mbx_ple_nvfp4_cfg() -> dict:
++    """Our hibrid checkpoints' top-level `ple_quantization` block, iff it declares format "nvfp4"."""
++    try:
++        from vllm.config import get_current_vllm_config
++        mc = get_current_vllm_config().model_config
++        for obj in (getattr(mc, "hf_config", None), getattr(mc, "hf_text_config", None)):
++            if obj is None:
++                continue
++            q = getattr(obj, "ple_quantization", None)
++            if q is None and hasattr(obj, "to_dict"):
++                q = obj.to_dict().get("ple_quantization")
++            if isinstance(q, dict) and str(q.get("format", "")).lower() == "nvfp4":
++                return q
++    except Exception:
++        pass
++    return {}
++
++
++class _MbxPLENvfp4EmbeddingMethod(Qwen4ExpPLEEmbeddingMethod):
++    """PLE rows as NVFP4: uint8 packed e2m1 pairs + fp8 per-16 scales + one fp32 global; dequantized in embedding()."""
++
++    BLOCK = 16
++    _LUT = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
++            -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
++
++    def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
++                       input_size, output_size, params_dtype, **extra_weight_attrs):
++        del input_size, output_size, extra_weight_attrs
++        if isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding):
++            raise RuntimeError("MBX NVFP4 PLE is device-resident only: set engram-config {\"cpu_offload\": false}")
++        rows = int(sum(output_partition_sizes))
++        dim = int(input_size_per_partition)
++        assert dim % self.BLOCK == 0, f"PLE dim {dim} is not NVFP4-blockable"
++        layer._mbx_mmap = _mbx_ple_mmap()
++        layer._mbx_mmap_rows = rows
++        if layer._mbx_mmap:
++            layer._mbx_model_dir = _mbx_ple_model_dir()
++        n_alloc = 0 if layer._mbx_mmap else rows
++        packed = nn.Parameter(layer.allocate_embedding_weight(n_alloc, dim // 2, torch.uint8), requires_grad=False)
++        layer.register_parameter("nvfp4_packed", packed)
++        layer.register_parameter("weight", packed)   # alias: upstream logs weight.dtype/device/is_pinned()
++        layer.register_parameter("nvfp4_scales", nn.Parameter(
++            layer.allocate_embedding_weight(n_alloc, dim // self.BLOCK, torch.float8_e4m3fn), requires_grad=False))
++        layer.register_parameter("nvfp4_global", nn.Parameter(torch.ones((), dtype=torch.float32), requires_grad=False))
++        layer.register_buffer("nvfp4_lut", torch.tensor(self._LUT, dtype=torch.float32), persistent=False)
++        layer._mbx_nvfp4 = True
++        layer._mbx_out_dtype = params_dtype
++        layer._mbx_rows_loaded = 0
++        print(f"MBX NVFP4 PLE: partition {rows} rows x {dim} (block {self.BLOCK})", flush=True)
++
++    def process_weights_after_loading(self, layer) -> None:
++        if getattr(layer, "_mbx_mmap", False):
++            got = int(getattr(layer, "_mbx_rows_loaded", 0))
++            if got != int(layer._mbx_mmap_rows):
++                raise RuntimeError(f"PLE: partition has {layer._mbx_mmap_rows} rows, {got} seen")
++            layer.nvfp4_lut.data = layer.nvfp4_lut.data.to(layer.nvfp4_global.device)
++            _mbx_mmap_attach(layer)
++            return
++        exp = int(layer.nvfp4_packed.shape[0])
++        got = int(getattr(layer, "_mbx_rows_loaded", 0))
++        si = layer.shard_indices
++        if got != int(si.org_vocab_end_index - si.org_vocab_start_index):
++            raise RuntimeError(f"MBX NVFP4 PLE: partition has {exp} rows but only {got} were loaded")
++        layer.nvfp4_lut.data = layer.nvfp4_lut.data.to(layer.nvfp4_packed.device)
++        print(f"PLE: NVFP4 table resident on {layer.nvfp4_packed.device} ({got} rows loaded of {exp}, "
++              f"ETP={int(getattr(layer, 'tp_size', 1) or 1)}, global scale {float(layer.nvfp4_global):.4e})", flush=True)
++
++    def embedding(self, layer, input_: torch.Tensor) -> torch.Tensor:
++        shape = input_.shape
++        ids = input_.reshape(-1)
++        sc8 = None
++        if getattr(layer, "_mbx_mmap", False):
++            pk, sc8 = _mbx_ple_rows(layer, ids)
++        else:
++            pk = layer.nvfp4_packed.index_select(0, ids)
++        rows = pk.shape[0]
++        codes = torch.stack(((pk & 0x0F), (pk >> 4)), dim=-1).view(rows, -1).long()
++        x = layer.nvfp4_lut[codes]
++        sc = (layer.nvfp4_scales.index_select(0, ids) if sc8 is None else sc8).to(torch.float32) * layer.nvfp4_global
++        x = x.view(rows, -1, self.BLOCK) * sc.unsqueeze(-1)
++        return x.view(*shape, -1).to(getattr(layer, "_mbx_out_dtype", None) or torch.bfloat16)
++
++    def dequantize(self, layer, embeddings: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
++        del layer
++        return embeddings.to(output_dtype)
++
++
++# ---- MBX 19 ----------------------------------------------------------------------------------------------------------
++import ctypes as _mbx_ct
++import re as _mbx_re
++
++
++def _mbx_ple_mmap() -> bool:
++    return _mbx_os.environ.get("MBX_PLE_MMAP", "0") == "1"
++
++
++def _mbx_ple_model_dir() -> str:
++    d = _mbx_os.environ.get("MBX_PLE_MMAP_DIR")
++    if d:
++        return d
++    from vllm.config import get_current_vllm_config
++    return get_current_vllm_config().model_config.model
++
++
++_MBX_TAB_RE = _mbx_re.compile(r"^(.*)ngram_embedding\.(?:shard_(\d+)\.(weight|weight_scale)|nvfp4_shard_(\d+)\.(packed|scales))$")
++
++
++def _mbx_ple_table(model_dir: str) -> dict:
++    import json, struct
++    idx = json.load(open(_mbx_os.path.join(model_dir, "model.safetensors.index.json")))["weight_map"]
++    want, owners = {}, set()
++    for name, f in idx.items():
++        m = _MBX_TAB_RE.match(name)
++        if not m:
++            continue
++        owners.add(m.group(1))
++        if m.group(2) is not None:
++            k, kd = int(m.group(2)), 0 if m.group(3) == "weight" else 1
++        else:
++            k, kd = int(m.group(4)), 0 if m.group(5) == "packed" else 1
++        want[(k, kd)] = (name, _mbx_os.path.join(model_dir, f))
++    if len(owners) != 1:
++        raise RuntimeError(f"PLE: {len(owners)} tables in the index, expected 1")
++    ns = len(want) // 2
++    if not ns or sorted(want) != [(k, kd) for k in range(ns) for kd in (0, 1)]:
++        raise RuntimeError("PLE: incomplete table in the index")
++    hdrs, ent = {}, []
++    for k in range(ns):
++        for kd in (0, 1):
++            name, path = want[(k, kd)]
++            if path not in hdrs:
++                with open(path, "rb") as fh:
++                    hl = struct.unpack("<Q", fh.read(8))[0]
++                    hdrs[path] = (8 + hl, json.loads(fh.read(hl)))
++            base, h = hdrs[path]
++            t = h[name]
++            a, b = t["data_offsets"]
++            r, cols = int(t["shape"][0]), int(t["shape"][1])
++            if b - a != r * cols:
++                raise RuntimeError(f"PLE: {name}: size mismatch")
++            ent.append((path, base + a, r, cols))
++    S, cp, cs = ent[0][2], ent[0][3], ent[1][3]
++    for i, (_, _, r, cols) in enumerate(ent):
++        if r != S or cols != (cs if i & 1 else cp):
++            raise RuntimeError("PLE: unequal table shards")
++    return {"ent": ent, "S": S, "ns": ns, "cp": cp, "cs": cs, "rows": S * ns, "dir": model_dir}
++
++
++class _MbxDLDevice(_mbx_ct.Structure):
++    _fields_ = [("device_type", _mbx_ct.c_int32), ("device_id", _mbx_ct.c_int32)]
++
++
++class _MbxDLDataType(_mbx_ct.Structure):
++    _fields_ = [("code", _mbx_ct.c_uint8), ("bits", _mbx_ct.c_uint8), ("lanes", _mbx_ct.c_uint16)]
++
++
++class _MbxDLTensor(_mbx_ct.Structure):
++    _fields_ = [("data", _mbx_ct.c_void_p), ("device", _MbxDLDevice), ("ndim", _mbx_ct.c_int32),
++                ("dtype", _MbxDLDataType), ("shape", _mbx_ct.POINTER(_mbx_ct.c_int64)),
++                ("strides", _mbx_ct.POINTER(_mbx_ct.c_int64)), ("byte_offset", _mbx_ct.c_uint64)]
++
++
++class _MbxDLManagedTensor(_mbx_ct.Structure):
++    pass
++
++
++_MbxDLDeleter = _mbx_ct.CFUNCTYPE(None, _mbx_ct.POINTER(_MbxDLManagedTensor))
++_MbxDLManagedTensor._fields_ = [("dl_tensor", _MbxDLTensor), ("manager_ctx", _mbx_ct.c_void_p),
++                                ("deleter", _MbxDLDeleter)]
++
++
++def _mbx_dl_u8(ptr: int, numel: int, device_id: int, keep: list, cuda: bool = True) -> torch.Tensor:
++    shape = (_mbx_ct.c_int64 * 1)(numel)
++    m = _MbxDLManagedTensor()
++    m.dl_tensor.data = _mbx_ct.c_void_p(ptr)
++    m.dl_tensor.device = _MbxDLDevice(2 if cuda else 1, device_id if cuda else 0)
++    m.dl_tensor.ndim = 1
++    m.dl_tensor.dtype = _MbxDLDataType(1, 8, 1)
++    m.dl_tensor.shape = shape
++    m.dl_tensor.strides = None
++    m.dl_tensor.byte_offset = 0
++    m.manager_ctx = None
++    m.deleter = _MbxDLDeleter()
++    keep.extend((shape, m))
++    _mbx_ct.pythonapi.PyCapsule_New.restype = _mbx_ct.py_object
++    _mbx_ct.pythonapi.PyCapsule_New.argtypes = [_mbx_ct.c_void_p, _mbx_ct.c_char_p, _mbx_ct.c_void_p]
++    return torch.from_dlpack(_mbx_ct.pythonapi.PyCapsule_New(_mbx_ct.addressof(m), b"dltensor", None))
++
++
++class _MbxTab:
++    pass
++
++
++_MBX_PLE_KEEP = []
++
++
++def _mbx_mmap_map(tab: dict, device_id: int, cuda: bool = True) -> _MbxTab:
++    import mmap
++    import numpy as np
++    T = _MbxTab()
++    T.keep, T.maps, addr = [], [], {}
++    for path, _, _, _ in tab["ent"]:
++        if path in addr:
++            continue
++        fd = _mbx_os.open(path, _mbx_os.O_RDONLY)
++        try:
++            mm = mmap.mmap(fd, 0, prot=mmap.PROT_READ, flags=mmap.MAP_SHARED)
++        finally:
++            _mbx_os.close(fd)
++        T.maps.append(mm)
++        addr[path] = (int(np.frombuffer(mm, dtype=np.uint8).ctypes.data), len(mm))
++    lo = min(a for a, _ in addr.values())
++    hi = max(a + ln for a, ln in addr.values())
++    dev = torch.device("cuda", device_id) if cuda else torch.device("cpu")
++    T.span = _mbx_dl_u8(lo, hi - lo, device_id, T.keep, cuda)
++    offs = [addr[p][0] - lo + o for p, o, _, _ in tab["ent"]]
++    T.offp = torch.tensor(offs[0::2], dtype=torch.int64, device=dev)
++    T.offs = torch.tensor(offs[1::2], dtype=torch.int64, device=dev)
++    T.S, T.ns, T.cp, T.cs, T.rows = tab["S"], tab["ns"], tab["cp"], tab["cs"], tab["rows"]
++    T.ap = torch.arange(T.cp, dtype=torch.int64, device=dev)
++    T.as_ = torch.arange(T.cs, dtype=torch.int64, device=dev)
++    T.tab = tab
++    return T
++
++
++def _mbx_mm_gather(layer, ids: torch.Tensor):
++    if _mbx_os.name == "nt":
++        raise RuntimeError("Windows cannot use original Linux mapped CPU VA as a CUDA tensor")
++    T = layer._mbx_tab
++    ids = ids.clamp(0, T.rows - 1)
++    k = torch.div(ids, T.S, rounding_mode="floor")
++    r = ids - k * T.S
++    pk = T.span[(T.offp[k] + r * T.cp).unsqueeze(1) + T.ap]
++    sc = T.span[(T.offs[k] + r * T.cs).unsqueeze(1) + T.as_]
++    return pk, sc.view(torch.float8_e4m3fn)
++
++
++def _mbx_ple_rows(layer, ids: torch.Tensor):
++    return _mbx_mm_gather(layer, ids)
++
++
++def _mbx_mmap_populate(T, why: str) -> None:
++    import mmap
++    import time
++    t0, tot = time.time(), 0
++    adv = getattr(mmap, "MADV_POPULATE_READ", 22)
++    for mm in T.maps:
++        tot += len(mm)
++        try:
++            mm.madvise(adv)
++        except Exception:  # noqa: BLE001
++            for off in range(0, len(mm), mmap.PAGESIZE):
++                mm[off]
++    print(f"PLE: populated {tot / 2**30:.2f} GiB in {time.time() - t0:.1f}s ({why})", flush=True)
++
++
++def _mbx_hook_warmup_populate() -> None:
++    try:
++        from vllm.v1.worker import gpu_worker as _gw
++    except Exception as e:  # noqa: BLE001
++        print(f"PLE: no warm-up hook ({e})", flush=True)
++        return
++    W = _gw.Worker
++    if getattr(W.compile_or_warm_up_model, "_mbx_ple", False):
++        return
++    orig = W.compile_or_warm_up_model
++
++    def wrapped(self, *a, **kw):
++        out = orig(self, *a, **kw)
++        for T in _MBX_PLE_KEEP:
++            _mbx_mmap_populate(T, "after warm-up")
++        return out
++
++    wrapped._mbx_ple = True
++    W.compile_or_warm_up_model = wrapped
++
++
++def _mbx_mmap_attach(layer) -> None:
++    import threading
++    import time
++    t0 = time.time()
++    tab = _mbx_ple_table(layer._mbx_model_dir)
++    if int(layer._mbx_mmap_rows) > tab["rows"] or int(layer.shard_indices.org_vocab_start_index) != 0 \
++            or int(layer.shard_indices.org_vocab_end_index) > tab["rows"]:
++        raise RuntimeError("PLE: MBX_PLE_MMAP needs the whole table on this rank (TP=1)")
++    if _mbx_os.name == "nt":
++        from vllm._rtx_spark.runtime.ple import attach_nvme_table
++        return attach_nvme_table(layer, tab, _MbxTab, _MBX_ATTACH_HOOKS, _MBX_PLE_KEEP)
++    T = _mbx_mmap_map(tab, torch.cuda.current_device())
++    layer._mbx_tab = T
++    _MBX_PLE_KEEP.append(T)
++    mode = _mbx_os.environ.get("MBX_PLE_MMAP_PREWARM", "auto")
++    trigger = _mbx_os.environ.get("MBX_PLE_MMAP_TRIGGER", "/cache/mbx-ple-prewarm")
++    if mode == "1":
++        _mbx_mmap_populate(T, "at load")
++    elif mode == "auto":
++        _mbx_hook_warmup_populate()
++    delay = int(mode) if mode.isdigit() and int(mode) > 1 else None
++
++    def _watch():
++        t_start, fired = time.time(), False
++        while True:
++            time.sleep(2.0)
++            if _mbx_os.path.exists(trigger):
++                _mbx_mmap_populate(T, "trigger")
++                try:
++                    _mbx_os.remove(trigger)
++                except OSError:
++                    pass
++            elif delay is not None and not fired and time.time() - t_start >= delay:
++                _mbx_mmap_populate(T, f"{delay}s after load")
++                fired = True
++
++    threading.Thread(target=_watch, name="mbx-ple-prewarm", daemon=True).start()
++    gib = tab["rows"] * (tab["cp"] + tab["cs"]) / 2**30
++    print(f"PLE: table mapped from {tab['dir']} ({tab['ns']} shards x {tab['S']} rows, {gib:.2f} GiB, prewarm={mode}, "
++          f"{time.time() - t0:.1f}s)", flush=True)
++    for f in _MBX_ATTACH_HOOKS:
++        f(layer)
++
++
++_MBX_ATTACH_HOOKS = []
++
++
++# ---- MBX 20 ----------------------------------------------------------------------------------------------------------
++_MBX_T = {}
++_MBX_T_LAYERS = {}
++
++
++def _mbx_t_mode() -> str:
++    m = _mbx_os.environ.get("MBX_PLE_MMAP_MODE", "mmap").lower()
++    return m if m in ("nvme", "mmap") else "mmap"
++
++
++def _mbx_t_lib():
++    if "lib" not in _MBX_T:
++        c_ = _mbx_ct
++        if _mbx_os.name == "nt":
++            from vllm._rtx_spark.runtime.ple import library
++            lib = library("MBX_PLE_LIB")
++        else:
++            lib = c_.CDLL(_mbx_os.environ.get("MBX_PLE_LIB", "/opt/mbx/lib/libmbx_ple_nvme.so"))
++        P, I32, I64 = c_.c_void_p, c_.c_int32, c_.c_int64
++        lib.mbx_t_prepare.argtypes = [P, P, I32, I64, I32, I32, c_.c_char_p]
++        lib.mbx_t_prepare.restype = c_.c_int
++        lib.mbx_t_ok2.argtypes = [c_.c_char_p, I64, I32, I32]
++        lib.mbx_t_ok2.restype = c_.c_int
++        lib.mbx_t_fd.argtypes = [c_.c_char_p]
++        lib.mbx_t_fd.restype = c_.c_int
++        lib.mbx_t_open.argtypes = [c_.c_int]
++        lib.mbx_t_open.restype = c_.c_int
++        lib.mbx_t_read.argtypes = [c_.c_int, P, I64, P, P, I32, I32, c_.c_int]
++        lib.mbx_t_read.restype = c_.c_int
++        _MBX_T["lib"] = lib
++        _MBX_T["qd"] = int(_mbx_os.environ.get("MBX_PLE_QD", "256"))
++        _MBX_T["q"] = lib.mbx_t_open(_MBX_T["qd"]) == 0
++        _MBX_T["nt"] = int(_mbx_os.environ.get("MBX_PLE_NVME_THREADS", "32"))
++    return _MBX_T["lib"]
++
++
++def _mbx_t_setup(layer) -> None:
++    import hashlib
++    import json
++    import time
++    lib = _mbx_t_lib()
++    tab = layer._mbx_tab.tab
++    ent, S, NS, cp, cs = tab["ent"], tab["S"], tab["ns"], tab["cp"], tab["cs"]
++    sig = [_mbx_os.path.realpath(tab["dir"])]
++    for p, o, r, cols in ent:
++        st = _mbx_os.stat(p)
++        sig.append([_mbx_os.path.basename(p), o, r, cols, st.st_size, st.st_mtime_ns])
++    tag = hashlib.sha1(json.dumps(sig).encode()).hexdigest()[:12]
++    d = _mbx_os.environ.get("MBX_PLE_NVME_DIR", "/cache/ple-nvme")
++    _mbx_os.makedirs(d, exist_ok=True)
++    path = f"{d}/map-{tag}"
++    t0 = time.time()
++    reuse = lib.mbx_t_ok2(path.encode(), S * NS, cp, cs) == 1
++    if not reuse:
++        print(f"PLE: preparing map {path}", flush=True)
++        paths = (_mbx_ct.c_char_p * len(ent))(*[e[0].encode() for e in ent])
++        offs = (_mbx_ct.c_int64 * len(ent))(*[e[1] for e in ent])
++        rc = lib.mbx_t_prepare(paths, offs, NS, S, cp, cs, path.encode())
++        if rc == 5:
++            raise RuntimeError("PLE: invalid quant")
++        if rc:
++            raise RuntimeError(f"PLE: map failed ({rc})")
++    layer._mbx_t_fd = lib.mbx_t_fd(path.encode())
++    if layer._mbx_t_fd < 0:
++        raise RuntimeError("PLE: map open failed")
++    print(f"PLE: map ready ({'reused' if reuse else f'built in {time.time() - t0:.0f} s'})", flush=True)
++
++
++def _mbx_t_attach(layer) -> None:
++    layer._mbx_name = f"t{len(_MBX_T_LAYERS)}"
++    _MBX_T_LAYERS[layer._mbx_name] = layer
++    if _mbx_t_mode() == "nvme":
++        _mbx_t_setup(layer)
++
++
++_MBX_ATTACH_HOOKS.append(_mbx_t_attach)
++
++
++def _mbx_t_gather(layer, ids: torch.Tensor):
++    import numpy as np
++    lib = _mbx_t_lib()
++    T = layer._mbx_tab
++    uniq, inv = np.unique(ids.detach().cpu().numpy().astype(np.int64), return_inverse=True)
++    n = len(uniq)
++    op = np.empty((n, T.cp), dtype=np.uint8)
++    os_ = np.empty((n, T.cs), dtype=np.uint8)
++    rows = np.ascontiguousarray(uniq)
++    rc = lib.mbx_t_read(layer._mbx_t_fd, rows.ctypes.data, n, op.ctypes.data, os_.ctypes.data, T.cp, T.cs,
++                        0 if _MBX_T.get("q") else _MBX_T["nt"])
++    if rc:
++        raise RuntimeError(f"PLE: table read failed ({rc})")
++    return torch.from_numpy(op[inv.reshape(-1)]), torch.from_numpy(os_[inv.reshape(-1)])
++
++
++def _mbx_t_gather_sync(layer, ids, packed_out, scales_out) -> None:
++    if _mbx_t_mode() != "nvme" or (ids.is_cuda and torch.cuda.is_current_stream_capturing()):
++        pk, sc = _mbx_mm_gather(layer, ids)
++        sc = sc.view(torch.uint8)
++    else:
++        pk, sc = _mbx_t_gather(layer, ids)
++    packed_out.copy_(pk)
++    scales_out.copy_(sc)
++
++
++def _mbx_t_gather_impl(ids: torch.Tensor, packed_out: torch.Tensor, scales_out: torch.Tensor, layer_name: str) -> None:
++    layer = _MBX_T_LAYERS[layer_name]
++    _mbx_t_gather_sync(layer, ids.clamp(0, layer._mbx_tab.rows - 1), packed_out, scales_out)
++
++
++_mbx_t_gather_eager = eager_break_during_capture(_mbx_t_gather_impl)
++
++
++def _mbx_ple_rows(layer, ids: torch.Tensor):
++    if _mbx_t_mode() != "nvme":
++        return _mbx_mm_gather(layer, ids)
++    T = layer._mbx_tab
++    n = ids.shape[0]
++    pk = torch.empty((n, T.cp), dtype=torch.uint8, device=ids.device)
++    sc = torch.empty((n, T.cs), dtype=torch.uint8, device=ids.device)
++    _mbx_t_gather_eager(ids, pk, sc, layer._mbx_name)
++    return pk, sc.view(torch.float8_e4m3fn)
++
++
++# ---- MBX 21 (async reads; based on Alssndr0's opt_ple_async, Apache-2.0) ---------------------------------------------
++def _mbx_pa_mode() -> str:
++    m = _mbx_os.environ.get("MBX_PLE_ASYNC", "0").lower()
++    return "1" if m == "1" else "0"
++
++
++class _MbxPA:
++    pass
++
++
++def _mbx_pa_init(layer) -> None:
++    mode = _mbx_pa_mode()
++    if mode == "0" or _mbx_t_mode() != "nvme":
++        return
++    try:
++        from vllm.config import get_current_vllm_config
++        mbt = int(get_current_vllm_config().scheduler_config.max_num_batched_tokens)
++    except Exception:  # noqa: BLE001
++        mbt = 8192
++    T = layer._mbx_tab
++    A = _MbxPA()
++    A.max_n = int(_mbx_os.environ.get("MBX_PLE_ASYNC_MAX", str(mbt * 64)))
++    A.pin_ids = torch.zeros(A.max_n, dtype=torch.int64, pin_memory=True)
++    A.pin_pk = torch.zeros((A.max_n, T.cp), dtype=torch.uint8, pin_memory=True)
++    A.pin_sc = torch.zeros((A.max_n, T.cs), dtype=torch.uint8, pin_memory=True)
++    A.flags = torch.zeros(32, dtype=torch.int32, pin_memory=True)
++    A.graphs = True
++    A.prefetch = _mbx_os.environ.get("MBX_PLE_ASYNC_PREFETCH", "1") == "1"
++    A.checks = 3
++    A.pending = None
++    _mbx_t_lib()
++    if _mbx_os.name == "nt":
++        from vllm._rtx_spark.runtime.ple import library
++        lib = library("MBX_PLE_ASYNC_LIB")
++    else:
++        lib = _mbx_ct.CDLL(_mbx_os.environ.get("MBX_PLE_ASYNC_LIB", "/opt/mbx/lib/libmbx_ple_async.so"))
++    U64, I = _mbx_ct.c_uint64, _mbx_ct.c_int
++    lib.mbx_pa_init.argtypes = [_mbx_ct.c_char_p, I, I, I, I, I, I, U64, U64, U64, U64, U64]
++    lib.mbx_pa_post.argtypes = [U64, I]
++    lib.mbx_pa_wait.argtypes = [U64]
++    lib.mbx_pa_jobs.restype = _mbx_ct.c_int64 if _mbx_os.name == "nt" else _mbx_ct.c_long
++    lib.mbx_pa_read_us.restype = _mbx_ct.c_double
++    fp = A.flags.data_ptr()
++    rc = lib.mbx_pa_init(_mbx_os.environ.get("MBX_PLE_LIB", "/opt/mbx/lib/libmbx_ple_nvme.so").encode(),
++                         layer._mbx_t_fd, T.cp, T.cs, A.max_n, _MBX_T["nt"], _MBX_T["qd"], A.pin_ids.data_ptr(),
++                         A.pin_pk.data_ptr(), A.pin_sc.data_ptr(), fp, fp + 64)
++    if rc:
++        print(f"PLE async: init failed ({rc}), synchronous reads", flush=True)
++        return
++    A.lib = lib
++    layer._mbx_pa = A
++    print(f"PLE async: on (graphs {'on' if A.graphs else 'off'}, prefetch {'on' if A.prefetch else 'off'}, "
++          f"max {A.max_n} ids)", flush=True)
++
++
++_MBX_ATTACH_HOOKS.append(_mbx_pa_init)
++
++
++def _mbx_pa_ok(A) -> bool:
++    return A.graphs or not torch.cuda.is_current_stream_capturing()
++
++
++def _mbx_pa_post(A, ids: torch.Tensor, n: int) -> None:
++    A.pin_ids[:n].copy_(ids.reshape(-1).to(torch.int64), non_blocking=True)
++    if A.lib.mbx_pa_post(torch.cuda.current_stream().cuda_stream, n):
++        raise RuntimeError("PLE async: post failed")
++
++
++def _mbx_pa_wait(A) -> None:
++    if A.lib.mbx_pa_wait(torch.cuda.current_stream().cuda_stream):
++        raise RuntimeError("PLE async: wait failed")
++
++
++def _mbx_pa_drop(A) -> None:
++    if A.pending is not None:
++        A.pending = None
++        _mbx_pa_wait(A)
++
++
++_mbx_t_gather_sync_base = _mbx_t_gather_sync
++
++
++def _mbx_t_gather_sync(layer, ids, packed_out, scales_out) -> None:  # noqa: F811
++    A = getattr(layer, "_mbx_pa", None)
++    n = ids.numel()
++    if A is None or not ids.is_cuda or n == 0 or n > A.max_n or not _mbx_pa_ok(A):
++        if A is not None and _mbx_pa_ok(A):
++            _mbx_pa_drop(A)
++        _mbx_t_gather_sync_base(layer, ids, packed_out, scales_out)
++        return
++    pend, A.pending = A.pending, None
++    if pend is not None and pend != n:
++        _mbx_pa_wait(A)
++        pend = None
++    if pend is not None and A.checks > 0 and not torch.cuda.is_current_stream_capturing():
++        A.checks -= 1
++        ref = ids.reshape(-1).to(torch.int64).cpu()
++        if not torch.equal(A.pin_ids[:n], ref):
++            A.prefetch = False
++            print("PLE async: prefetched ids differ, prefetch off", flush=True)
++            _mbx_pa_wait(A)
++            pend = None
++    if pend is None:
++        _mbx_pa_post(A, ids, n)
++    _mbx_pa_wait(A)
++    packed_out.copy_(A.pin_pk[:n].view(packed_out.shape), non_blocking=True)
++    scales_out.copy_(A.pin_sc[:n].view(scales_out.shape), non_blocking=True)
++    if A.lib.mbx_pa_failed():
++        raise RuntimeError("PLE async: table read failed")
++
++
++def _mbx_pa_start_impl(mod, input_ids, query_start_loc, ngram_context, layer_name) -> None:
++    layer = _MBX_T_LAYERS.get(layer_name)
++    A = getattr(layer, "_mbx_pa", None)
++    if A is None or not _mbx_pa_ok(A):
++        return
++    _mbx_pa_drop(A)
++    if not A.prefetch:
++        return
++    ids = mod.compute_ngram_ids(input_ids, query_start_loc, ngram_context).reshape(-1)
++    n = ids.numel()
++    if n == 0 or n > A.max_n:
++        return
++    _mbx_pa_post(A, ids.clamp(0, layer._mbx_tab.rows - 1), n)
++    A.pending = n
++
++
++_mbx_pa_start_eager = eager_break_during_capture(_mbx_pa_start_impl)
++
++
++
++# ---- MBX 28: fp8 PLE table (global scale) from its own folder, on the table reader -----------------------------------
++def _mbx_ple_fp8_dir() -> str:
++    d = _mbx_os.environ.get("MBX_PLE_FP8_DIR", "")
++    return d if d and _mbx_ple_mmap() else ""
++
++
++def _mbx_ple_fp8_table(d: str):
++    import json, struct
++    pat = _mbx_re.compile(r"ngram_embedding\.shard_(\d+)\.weight$")
++    shards, scale = {}, None
++    for f in sorted(_mbx_os.listdir(d)):
++        if not f.endswith(".safetensors"):
++            continue
++        path = _mbx_os.path.join(d, f)
++        with open(path, "rb") as fh:
++            hl = struct.unpack("<Q", fh.read(8))[0]
++            hdr = json.loads(fh.read(hl))
++            for name, t in hdr.items():
++                if name == "__metadata__" or ".ngram_embedding." not in name:
++                    continue
++                m = pat.search(name)
++                if m:
++                    if t["dtype"] != "F8_E4M3":
++                        raise RuntimeError(f"PLE fp8: {name} is {t['dtype']}")
++                    r, cols = int(t["shape"][0]), int(t["shape"][1])
++                    shards[int(m.group(1))] = (path, 8 + hl + t["data_offsets"][0], r, cols)
++                elif name.endswith("ngram_embedding.weight_scale"):
++                    lo, hi = t["data_offsets"]
++                    fh.seek(8 + hl + lo)
++                    dt = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}[t["dtype"]]
++                    scale = float(torch.frombuffer(bytearray(fh.read(hi - lo)), dtype=dt).float().reshape(-1)[0])
++    ns = len(shards)
++    if not ns or sorted(shards) != list(range(ns)) or scale is None:
++        raise RuntimeError(f"PLE fp8: incomplete table in {d}")
++    S, cp = shards[0][2], shards[0][3]
++    ent = []
++    for k in range(ns):
++        path, off, r, cols = shards[k]
++        if r != S or cols != cp:
++            raise RuntimeError("PLE fp8: unequal table shards")
++        ent += [(path, off, S, cp), (path, off, S, 0)]
++    return {"ent": ent, "S": S, "ns": ns, "cp": cp, "cs": 0, "rows": S * ns, "dir": d}, scale
++
++
++class _MbxPLEFp8DiskMethod(Qwen4ExpPLEFp8EmbeddingMethod):
++    def create_weights(self, layer, input_size_per_partition, output_partition_sizes,
++                       input_size, output_size, params_dtype, **extra_weight_attrs):
++        del input_size, output_size, extra_weight_attrs
++        if isinstance(layer, Qwen4ExpPLEPinnedHostEmbedding):
++            raise RuntimeError("MBX fp8 PLE table needs engram-config {\"cpu_offload\": false}")
++        layer.register_parameter("weight", nn.Parameter(
++            torch.empty((0, int(input_size_per_partition)), dtype=torch.float8_e4m3fn), requires_grad=False))
++        layer.register_parameter("weight_scale", nn.Parameter(torch.ones((), dtype=torch.float32), requires_grad=False))
++        layer._mbx_mmap = True
++        layer._mbx_mmap_rows = int(sum(output_partition_sizes))
++        layer._mbx_out_dtype = params_dtype
++
++    def process_weights_after_loading(self, layer) -> None:
++        import time
++        t0 = time.time()
++        tab, scale = _mbx_ple_fp8_table(_mbx_ple_fp8_dir())
++        if int(layer._mbx_mmap_rows) > tab["rows"]:
++            raise RuntimeError("PLE fp8: the whole table must be on this rank (TP=1)")
++        layer.weight_scale.data.fill_(scale)
++        T = _mbx_mmap_map(tab, torch.cuda.current_device())
++        layer._mbx_tab = T
++        _MBX_PLE_KEEP.append(T)
++        print(f"PLE: fp8 table mapped from {tab['dir']} ({tab['ns']} shards x {tab['S']} rows x {tab['cp']}, "
++              f"{tab['rows'] * tab['cp'] / 2**30:.2f} GiB, scale {scale:.4e}, {time.time() - t0:.1f}s)", flush=True)
++        for f in _MBX_ATTACH_HOOKS:
++            f(layer)
++
++    def embedding(self, layer, input_: torch.Tensor) -> torch.Tensor:
++        shape = input_.shape
++        pk, _ = _mbx_ple_rows(layer, input_.reshape(-1))
++        return pk.view(torch.float8_e4m3fn).view(*shape, -1)
+diff --git a/vllm/models/qwen4_exp/nvidia/hyperconnection.py b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+index dcf8daa956ae57e0278200902e19dc21c3c4e927..54b0d1b5618bc10db1ce9797c460ab41463f21dd 100644
+--- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
++++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
+@@ -32,12 +32,16 @@ from vllm.model_executor.layers.linear import (
+ )
+ from vllm.model_executor.models.utils import maybe_prefix
+ from vllm.platforms import current_platform
++from vllm.utils.import_utils import has_cutedsl
++from vllm._rtx_spark.kernels.hc_upmix import hc_upmix_or_original
+ 
+ from ..common.hyperconnection import (
+     GroupedGemmaRMSNorm,
+     HyperConnectionConfig,
+ )
+-from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
++from .ops.cute_dsl.hc_down_silu import (
++    MAX_FUSED_M, hc_down_silu, has_windows_hc_aot,
++)
+ from .ops.hc import (
+     grouped_gemma_rmsnorm,
+     hc_combine,
+@@ -71,6 +75,7 @@ class GatedResidual(nn.Module):
+         config: HyperConnectionConfig,
+         use_combine: bool = True,
+         prefix: str = "",
++        quant_config=None,  # MBX hc quant: ModelOpt picks per module (quantized_layers / ignore); None = bf16 as before
+     ) -> None:
+         super().__init__()
+         self.config = config
+@@ -110,7 +115,8 @@ class GatedResidual(nn.Module):
+             )
+             weight = self.input_mix_weight_down_block_inject.weight
+             self._use_hc_down_silu = (
+-                weight.shape[1] % 8 == 0
++                (has_cutedsl() or has_windows_hc_aot())
++                and weight.shape[1] % 8 == 0
+                 and weight.dtype == torch.bfloat16
+                 and current_platform.has_device_capability(90)
+             )
+@@ -129,7 +135,7 @@ class GatedResidual(nn.Module):
+             self.hyper_hidden_size,
+             bias=False,
+             params_dtype=config.params_dtype,
+-            quant_config=None,
++            quant_config=quant_config,  # MBX hc quant
+             prefix=maybe_prefix(prefix, "input_mix_weight_up"),
+             return_bias=False,
+         )
+@@ -169,8 +175,9 @@ class GatedResidual(nn.Module):
+         )
+ 
+         lora, injection = self._down_and_inject(xn)
+-        gate = self.input_mix_weight_up(lora)  # [M, D]
+-        block_input = hc_gate_mix(xn, gate, self.hc_count)
++        block_input = hc_upmix_or_original(
++            xn, lora, self.input_mix_weight_up, self.hc_count, hc_gate_mix
++        )
+ 
+         return hidden_states, block_input, injection
+ 
+@@ -197,8 +204,9 @@ class GatedResidual(nn.Module):
+         )
+ 
+         lora, injection = self._down_and_inject(xn)
+-        gate = self.input_mix_weight_up(lora)  # [M, D]
+-        block_input = hc_gate_mix(xn, gate, self.hc_count)
++        block_input = hc_upmix_or_original(
++            xn, lora, self.input_mix_weight_up, self.hc_count, hc_gate_mix
++        )
+ 
+         return hidden_states, block_input, injection
+ 
+diff --git a/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py b/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
+index 2ee1c7cb5a549d6dc147cdc1a2967bae81bde142..9f64c9e7d543b2d0d19655a4b282f4336ed34356 100644
+--- a/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
++++ b/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
+@@ -390,9 +390,9 @@ def enable_qwen4_exp_low_latency_gemm(
+             isinstance(child, LinearBase)
+             and type(child.quant_method) is UnquantizedLinearMethod
+         )
+-        is_head = (
+-            isinstance(child, ParallelLMHead)
+-            and type(child.quant_method) is UnquantizedEmbeddingMethod
++        is_head = isinstance(child, ParallelLMHead) and (
++            type(child.quant_method) is UnquantizedEmbeddingMethod
++            or type(child.quant_method) is UnquantizedLinearMethod  # MBX 45: ModelOpt-excluded bf16 head
+         )
+         if not (is_linear or is_head):
+             continue
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 2fb056bde43cfa5b0d9f0e15545e4ca3a2782c98..401fd56321cf88156ebe4ec05621dce0f1cf3b11 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
++from vllm._rtx_spark import dual_cohort
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Inference-only Qwen4Exp model."""
+ 
+@@ -34,14 +35,17 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     VocabParallelEmbedding,
+ )
+ from vllm.model_executor.models.interfaces import (
++    EagleModelMixin,
+     HasInnerState,
+     IsHybrid,
++    MambaStateShapes,
+     MixtureOfExperts,
+     MultiModalEmbeddings,
+     SupportsHCSP,
+     SupportsLoRA,
+     SupportsMRoPE,
+     SupportsPP,
++    SupportsReplaySSM,
+     _require_is_multimodal,
+ )
+ from vllm.model_executor.models.qwen3_5 import (
+@@ -279,10 +283,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         self.attn_hyper_connection = GatedResidual(
+             hc_config,
+             prefix=maybe_prefix(prefix, "attn_hyper_connection"),
++            quant_config=quant_config,  # MBX hc quant
+         )
+         self.mlp_hyper_connection = GatedResidual(
+             hc_config,
+             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
++            quant_config=quant_config,  # MBX hc quant
+         )
+ 
+     def forward(
+@@ -295,6 +301,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         input_ids: torch.Tensor | None,
+         query_start_loc: torch.Tensor | None,
+         ngram_context: torch.Tensor | None,
++        completed_aux_output: list[torch.Tensor] | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         if prev_block_output is None:
+             assert prev_injection is None
+@@ -325,6 +332,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         else:
+             hidden_states, block_input, injection = attn_hc.mix(hidden_states)
+ 
++        # Reuse the previous completed layer state already returned
++        # by the unchanged HC combine+norm.
++        if completed_aux_output is not None:
++            completed_aux_output.append(
++                hidden_states.unflatten(-1, (self.config.hc_count, self.config.hidden_size)).mean(dim=-2)
++            )
++
+         if self.use_hc_sequence_parallel:
+             # Positions retain the full token axis for both text and MRoPE inputs.
+             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+@@ -411,13 +425,22 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
+             moe.experts.update_expert_map()
+ 
+ 
+-class Qwen4ExpModel(nn.Module):
++class Qwen4ExpModel(nn.Module, EagleModelMixin):
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         super().__init__()
+         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
+         self.config = config
++        self._dflash2_aux_supported = (
++            vllm_config.parallel_config.tensor_parallel_size == 1
++            and vllm_config.parallel_config.pipeline_parallel_size == 1
++            and vllm_config.parallel_config.prefill_context_parallel_size == 1
++            and vllm_config.parallel_config.decode_context_parallel_size == 1
++            and config.hc_count == 4 and config.hidden_size == 2560
++            and config.num_hidden_layers == 48
++            and not is_hc_sequence_parallel_enabled(vllm_config)
++        )
+         self.num_redundant_experts = (
+             vllm_config.parallel_config.eplb_config.num_redundant_experts
+         )
+@@ -470,6 +493,7 @@ class Qwen4ExpModel(nn.Module):
+                 hc_config,
+                 use_combine=False,
+                 prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
++                quant_config=vllm_config.quant_config,  # MBX hc quant
+             )
+         else:
+             self.hyper_connection_mixer = None
+@@ -482,7 +506,7 @@ class Qwen4ExpModel(nn.Module):
+         # purely from config (NOT node identity) so P/D nodes stay consistent.
+         needs_mtp_hidden = (
+             spec_config is not None
+-            and getattr(spec_config, "method", None) == "mtp"
++            and (getattr(spec_config, "method", None) == "mtp" or dual_cohort.enabled())
+             and get_pp_group().is_last_rank
+         )
+         if needs_mtp_hidden:
+@@ -494,6 +518,28 @@ class Qwen4ExpModel(nn.Module):
+         else:
+             self._mtp_hidden_buffer = None
+ 
++    def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
++        # DFLASH2_HC_AUX_ADAPTER: author uses completed, zero-based layers.
++        if tuple(layers) != (6, 16, 26, 36, 46):
++            raise ValueError("Flash-Next DFlash2 requires completed layers5/15/25/35/45")
++        if not self._dflash2_aux_supported:
++            raise NotImplementedError("Flash-Next DFlash2 capture requires TP1/PP1/CP1 and unsharded HC4")
++        super()._set_aux_hidden_state_layers(layers)
++
++    def _dflash2_append_completed_aux(
++        self, aux_hidden_states, layer, hidden_states, block_output, injection
++    ) -> None:
++        # The local target delays its final MLP combine until the next layer.
++        # Materialize a separate value for the author's completed-layer feature;
++        # do not replace or mutate the target's existing pending tuple.
++        value = (layer.mlp_hyper_connection.combine(hidden_states, block_output, injection)
++                 if block_output is not None else hidden_states)
++        if value.shape[-1] != self.config.hc_count * self.config.hidden_size:
++            raise RuntimeError("Unexpected Flash-Next multi-stream feature width")
++        aux_hidden_states.append(
++            value.unflatten(-1, (self.config.hc_count, self.config.hidden_size)).mean(dim=-2)
++        )
++
+     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+         return self.embed_tokens(input_ids)
+ 
+@@ -521,7 +567,7 @@ class Qwen4ExpModel(nn.Module):
+         query_start_loc: torch.Tensor | None = None,
+         ngram_context: torch.Tensor | None = None,
+         deepstack_input_embeds: IntermediateTensors | None = None,
+-    ) -> torch.Tensor | IntermediateTensors:
++    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+         if get_pp_group().is_first_rank:
+             if inputs_embeds is not None:
+                 hidden_states = inputs_embeds
+@@ -548,6 +594,16 @@ class Qwen4ExpModel(nn.Module):
+             hidden_states = intermediate_tensors["hidden_states"]
+ 
+         full_num_tokens = positions.shape[-1]
++        aux_hidden_states: list[torch.Tensor] = []
++        # Exact current DFlash2 geometry only; PLE/deepstack boundaries
++        # must retain the existing producer-end materialization.
++        reuse_completed_aux = (
++            self._dflash2_aux_supported
++            and tuple(self.aux_hidden_state_layers) == (6, 16, 26, 36, 46)
++            and self.start_layer == 0 and self.end_layer == 48
++            and deepstack_input_embeds is None
++            and all(self.layers[index].ple is None for index in self.aux_hidden_state_layers)
++        )
+         block_output = None
+         injection = None
+         last_layer = None
+@@ -577,6 +633,10 @@ class Qwen4ExpModel(nn.Module):
+                 input_ids=input_ids,
+                 query_start_loc=query_start_loc,
+                 ngram_context=ngram_context,
++                completed_aux_output=(
++                    aux_hidden_states if reuse_completed_aux
++                    and layer_idx in self.aux_hidden_state_layers else None
++                ),
+             )
+             if deepstack_input_embeds is not None and layer_idx < len(
+                 deepstack_input_embeds
+@@ -604,6 +664,11 @@ class Qwen4ExpModel(nn.Module):
+                 injection = None
+                 hidden_states = hidden_states + deepstack_embed
+ 
++            if not reuse_completed_aux and layer_idx + 1 in self.aux_hidden_state_layers:
++                self._dflash2_append_completed_aux(
++                    aux_hidden_states, layer, hidden_states, block_output, injection
++                )
++
+         if not get_pp_group().is_last_rank:
+             # PP transports one tensor, not the delayed HC tuple. Materialize
+             # with the HC module that produced the pending injection.
+@@ -644,6 +709,8 @@ class Qwen4ExpModel(nn.Module):
+             # this tensor is needed by the final mixer regardless).
+             num_tokens = multi_hidden.shape[0]
+             self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
++        if aux_hidden_states:
++            return sample_hidden_states, aux_hidden_states
+         return sample_hidden_states
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+@@ -699,9 +766,10 @@ class Qwen4ExpForCausalLM(
+     SupportsPP,
+     Qwen4ExpMixtureOfExperts,
+     IsHybrid,
++    SupportsReplaySSM,
+ ):
+     packed_modules_mapping = {
+-        "qkv_proj": ["q_proj", "k_proj", "v_proj", "indexer.index_qk_proj"],
++        "qkv_proj": ["q_proj", "k_proj", "v_proj"] + ([] if __import__("os").environ.get("VLLM_FP8_HYBRID", "0").lower() in ("1", "true", "yes") else ["indexer.index_qk_proj"]),  # MBX 27
+         "gate_up_proj": ["gate_proj", "up_proj"],
+         "kv_proj": ["key_proj", "value_proj"],
+         "in_proj_qkvz": ["in_proj_qkv", "in_proj_z"],
+@@ -720,7 +788,7 @@ class Qwen4ExpForCausalLM(
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+         super().__init__()
+         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
+-        if vllm_config.lora_config is not None:
++        if vllm_config.lora_config is not None or __import__("os").environ.get("VLLM_FP8_HYBRID", "0").lower() in ("1", "true", "yes"):  # MBX 27
+             # LoRA does not support the merged QKV/indexer projection, so its
+             # packed mapping must keep the indexer separate.
+             self.packed_modules_mapping = self.packed_modules_mapping | {
+@@ -737,6 +805,7 @@ class Qwen4ExpForCausalLM(
+         self.lm_head = ParallelLMHead(
+             config.vocab_size,
+             config.hidden_size,
++            quant_config=vllm_config.quant_config,  # MBX lm_head quant
+             prefix=maybe_prefix(prefix, "lm_head"),
+         )
+         self.logits_processor = LogitsProcessor(config.vocab_size)
+@@ -815,20 +884,38 @@ class Qwen4ExpForCausalLM(
+             num_spec=num_spec,
+         )
+ 
++    @classmethod
++    def _uses_gdn_recoverssm(cls, vllm_config: VllmConfig) -> bool:
++        """One predicate for the replay record's shape AND dtype (they must
++        agree for the MambaSpec)."""
++        num_spec = (
++            vllm_config.speculative_config.num_speculative_tokens
++            if vllm_config.speculative_config
++            else 0
++        )
++        from vllm.model_executor.layers.mamba.recoverssm_utils import uses_recoverssm
++
++        return uses_recoverssm(vllm_config.cache_config, num_spec or 0)
++
+     @classmethod
+     def get_gdn_mamba_state_dtype_from_config(
+         cls, vllm_config: VllmConfig
+-    ) -> tuple[torch.dtype, torch.dtype]:
+-        return MambaStateDtypeCalculator.gated_delta_net_state_dtype(
+-            vllm_config.model_config.dtype,
+-            vllm_config.cache_config.mamba_cache_dtype,
+-            vllm_config.cache_config.mamba_ssm_cache_dtype,
++    ) -> tuple[torch.dtype, ...]:
++        dtypes: tuple[torch.dtype, ...] = (
++            MambaStateDtypeCalculator.gated_delta_net_state_dtype(
++                vllm_config.model_config.dtype,
++                vllm_config.cache_config.mamba_cache_dtype,
++                vllm_config.cache_config.mamba_ssm_cache_dtype,
++            )
+         )
++        if cls._uses_gdn_recoverssm(vllm_config):  # replay record, fp32
++            dtypes = (*dtypes, torch.float32)
++        return dtypes
+ 
+     @classmethod
+     def get_gdn_mamba_state_shape_from_config(
+         cls, vllm_config: VllmConfig
+-    ) -> tuple[tuple[int, int], tuple[int, int]]:
++    ) -> MambaStateShapes:
+         parallel_config = vllm_config.parallel_config
+         hf_config = vllm_config.model_config.hf_text_config
+         tp_size = parallel_config.tensor_parallel_size
+@@ -837,7 +924,7 @@ class Qwen4ExpForCausalLM(
+             if vllm_config.speculative_config
+             else 0
+         )
+-        return MambaStateShapeCalculator.gated_delta_net_state_shape(
++        shapes = MambaStateShapeCalculator.gated_delta_net_state_shape(
+             tp_size,
+             hf_config.linear_num_key_heads,
+             hf_config.linear_num_value_heads,
+@@ -846,18 +933,30 @@ class Qwen4ExpForCausalLM(
+             hf_config.linear_conv_kernel_dim,
+             num_spec,
+         )
++        if cls._uses_gdn_recoverssm(
++            vllm_config
++        ):  # replay record [HV, spec_query_len, V + K + 1]
++            shapes = (
++                *shapes,
++                (
++                    hf_config.linear_num_value_heads // tp_size,
++                    num_spec + 1,
++                    hf_config.linear_value_head_dim + hf_config.linear_key_head_dim + 1,
++                ),
++            )
++        return shapes
+ 
+     @classmethod
+     def get_mamba_state_dtype_from_config(
+         cls,
+         vllm_config: VllmConfig,
+-    ) -> tuple[torch.dtype, torch.dtype]:
++    ) -> tuple[torch.dtype, ...]:
+         return cls.get_gdn_mamba_state_dtype_from_config(vllm_config)
+ 
+     @classmethod
+     def get_mamba_state_shape_from_config(
+         cls, vllm_config: VllmConfig
+-    ) -> tuple[tuple[int, int], tuple[int, int]]:
++    ) -> MambaStateShapes:
+         return cls.get_gdn_mamba_state_shape_from_config(vllm_config)
+ 
+     @classmethod
+@@ -946,6 +1045,7 @@ class Qwen4ExpForConditionalGeneration(
+     HasInnerState,
+     SupportsHCSP,
+     Qwen4ExpMixtureOfExperts,
++    SupportsReplaySSM,
+ ):
+     """Qwen3-VL vision tower backed by the Qwen4Exp language model."""
+ 
+@@ -970,7 +1070,7 @@ class Qwen4ExpForConditionalGeneration(
+     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
+         nn.Module.__init__(self)
+         config: Qwen4ExpConfig = vllm_config.model_config.hf_config
+-        if vllm_config.lora_config is not None:
++        if vllm_config.lora_config is not None or __import__("os").environ.get("VLLM_FP8_HYBRID", "0").lower() in ("1", "true", "yes"):  # MBX 27
+             # LoRA does not support the merged QKV/indexer projection, so its
+             # packed mapping must keep the indexer separate.
+             self.packed_modules_mapping = self.packed_modules_mapping | {
+@@ -1138,14 +1238,15 @@ class Qwen4ExpForConditionalGeneration(
+     def get_mamba_state_dtype_from_config(
+         cls,
+         vllm_config: VllmConfig,
+-    ) -> tuple[torch.dtype, torch.dtype]:
++    ) -> tuple[torch.dtype, ...]:
+         return Qwen4ExpForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
+ 
+     @classmethod
+-    def get_mamba_state_shape_from_config(
++    def get_mamba_state_shape_from_config(  # type: ignore[override]
+         cls,
+         vllm_config: VllmConfig,
+-    ) -> tuple[tuple[int, int], tuple[int, int]]:
++    ) -> MambaStateShapes:
++        # GDN RecoverSSM adds a third state (the replay record) to Qwen3.5's two.
+         return Qwen4ExpForCausalLM.get_mamba_state_shape_from_config(vllm_config)
+ 
+     @classmethod
+diff --git a/vllm/models/qwen4_exp/nvidia/mtp.py b/vllm/models/qwen4_exp/nvidia/mtp.py
+index 32e95faa0dc882150a3b7dd9809641651fb2ff4e..50c7fb5b983ccc641a240a2d693fa5ad470758d1 100644
+--- a/vllm/models/qwen4_exp/nvidia/mtp.py
++++ b/vllm/models/qwen4_exp/nvidia/mtp.py
+@@ -35,7 +35,11 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
+     VocabParallelEmbedding,
+ )
+ from vllm.model_executor.model_loader.utils import configure_quant_config
+-from vllm.model_executor.models.interfaces import SupportsHCSP, SupportsPP
++from vllm.model_executor.models.interfaces import (
++    SupportsHCSP,
++    SupportsPP,
++    SupportsReplaySSM,
++)
+ from vllm.model_executor.models.qwen3_5 import Qwen3_5Model
+ from vllm.model_executor.models.utils import (
+     AutoWeightsLoader,
+@@ -169,6 +173,13 @@ def _make_draft_vllm_config(
+     return draft_vllm_config
+ 
+ 
++import os as _mbx_os  # MBX 42
++if _mbx_os.environ.get("MBX_DRAFT_HEAD2") or _mbx_os.environ.get("MBX_DRAFT_HEAD2_DUMP"):
++    from vllm._rtx_spark.recipes.qwen3_8_flash_next.helpers import mbx_draft_head2 as _mbx_dh2
++else:
++    _mbx_dh2 = None
++
++
+ class Qwen4ExpMultiTokenPredictor(nn.Module):
+     hf_to_vllm_mapper = Qwen3_5Model.hf_to_vllm_mapper | _EXTRA_WEIGHTS_MAPPER
+ 
+@@ -253,6 +264,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+             hc_config,
+             use_combine=False,
+             prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
++            quant_config=draft_vllm_config.quant_config,  # MBX hc quant
+         )
+         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
+             ["hidden_states"], self.hidden_size * self.hc_count
+@@ -397,7 +409,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
+         return loader.load_weights(weights, mapper=mapper)
+ 
+ 
+-class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts):
++class Qwen4ExpMTP(
++    nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts, SupportsReplaySSM
++):
+     packed_modules_mapping = {
+         "qkv_proj": ["q_proj", "k_proj", "v_proj"],
+         "gate_up_proj": ["gate_proj", "up_proj"],
+@@ -429,12 +443,18 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+                 self.lm_head = ParallelLMHead(
+                     config.vocab_size,
+                     config.hidden_size,
++                    quant_config=vllm_config.quant_config,  # MBX lm_head quant
+                     prefix=maybe_prefix(prefix, "lm_head"),
+                 )
+         else:
+             self.lm_head = PPMissingLayer()
+ 
+-        self.logits_processor = LogitsProcessor(config.vocab_size)
++        # MBX draft scale: sharpen the drafter's logits (exact — the verifier keeps the target's distribution)
++        import os as _os
++        _mbx_draft_scale = float(_os.environ.get("MBX_MTP_DRAFT_SCALE", "1.0"))
++        if _mbx_draft_scale != 1.0:
++            print(f"MBX MTP: draft logits scale = {_mbx_draft_scale} (MBX_MTP_DRAFT_SCALE)", flush=True)
++        self.logits_processor = LogitsProcessor(config.vocab_size, scale=_mbx_draft_scale)
+         self.make_empty_intermediate_tensors = (
+             self.model.make_empty_intermediate_tensors
+         )
+@@ -465,6 +485,16 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
+     def compute_logits(
+         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
+     ) -> torch.Tensor | None:
++        head2_logits = _mbx_dh2.logits if _mbx_dh2 is not None else None
++        if head2_logits is None and getattr(self, "_mbx_head2", None) is not None:
++            # A secondary MTP can install its head after this module was imported.
++            from vllm._rtx_spark.recipes.qwen3_8_flash_next.helpers.mbx_draft_head2 import (
++                logits as head2_logits,
++            )
++        if head2_logits is not None:
++            logits = head2_logits(self, hidden_states)
++            if logits is not None:
++                return logits
+         return self.logits_processor(self.lm_head, hidden_states)
+ 
+     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+diff --git a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+index 794eea87a6204b98d581f7f3aaedcee49892266e..32e527f45977d6588599db032494871e78c78d44 100644
+--- a/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
++++ b/vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+@@ -401,6 +401,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+         """Start the pinned lookup while the preceding decoder layer runs."""
+         embedding = self.ngram_embedding
+         if not embedding.supports_prefetch:
++            if getattr(embedding, "_mbx_pa", None) is not None:
++                _mbx_pa_start_eager(self, input_ids, query_start_loc, ngram_context, embedding._mbx_name)
+             return
+         ngram_ids = self.compute_ngram_ids(
+             input_ids,
+@@ -421,7 +423,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+         regular_weights: list[tuple[str, torch.Tensor]] = []
+         shard_prefix = "ngram_embedding.shard_"
+ 
++        _mbx_nv = getattr(self.ngram_embedding, "_mbx_nvfp4", False)  # MBX NVFP4 PLE
+         for name, loaded_weight in weights:
++            if _mbx_nv and _mbx_nvfp4_is_table(name):
++                loaded |= _mbx_nvfp4_load_tensor(self, name, loaded_weight)
++                continue
+             leaf_name = name.rsplit(".", 1)[-1]
+             if leaf_name.startswith("hashstats_") or leaf_name == "token_lookup":
+                 continue
+@@ -474,3 +480,51 @@ class Qwen4ExpNGramEmbedding(nn.Module):
+         if regular_weights:
+             loaded.update(AutoWeightsLoader(self).load_weights(regular_weights))
+         return loaded
++
++
++# ---- MBX: NVFP4 PLE table loader (vLLM 0.32) ------------------------------------------------------------
++import re as _mbx_re
++
++_MBX_NV_RE = _mbx_re.compile(r"ngram_embedding\.(?:shard_(\d+)\.(weight|weight_scale)|weight_scale_2|"
++                             r"nvfp4_shard_(\d+)\.(packed|scales)|nvfp4_global)$")
++
++
++def _mbx_nvfp4_is_table(name: str) -> bool:
++    return _MBX_NV_RE.search(name) is not None
++
++
++def _mbx_nvfp4_load_tensor(self, name: str, w: torch.Tensor) -> set:
++    """NVIDIA `shard_<k>.{weight,weight_scale}` + `weight_scale_2`, or our `nvfp4_shard_<k>.{packed,scales}` +
++    `nvfp4_global`, into the resident partition [padded_org_vocab_start, end)."""
++    emb = self.ngram_embedding
++    m = _MBX_NV_RE.search(name)
++    if name.endswith("weight_scale_2") or name.endswith("nvfp4_global"):
++        emb.nvfp4_global.data.copy_(w.to(torch.float32).reshape(()))
++        return {"ngram_embedding.nvfp4_global"}
++    if m.group(1) is not None:
++        k, kind = int(m.group(1)), ("packed" if m.group(2) == "weight" else "scales")
++        S = (emb.org_vocab_size + self.split_ngram_parts - 1) // self.split_ngram_parts
++    else:
++        from vllm.models.qwen4_exp.common.ngram_embedding import _mbx_ple_nvfp4_cfg
++        k, kind = int(m.group(3)), m.group(4)
++        S = int(_mbx_ple_nvfp4_cfg()["shard_rows"])
++    start, rows = k * S, int(w.shape[0])
++    p0 = int(emb.shard_indices.org_vocab_start_index)
++    p1 = int(emb.shard_indices.org_vocab_end_index)
++    lo, hi = max(start, p0), min(start + rows, p1)
++    if getattr(emb, "_mbx_mmap", False):
++        if kind == "packed" and hi > lo:
++            emb._mbx_rows_loaded = getattr(emb, "_mbx_rows_loaded", 0) + (hi - lo)
++        return {f"ngram_embedding.nvfp4_{kind}", "ngram_embedding.weight"}
++    param = emb.nvfp4_packed if kind == "packed" else emb.nvfp4_scales
++    if hi > lo:
++        src = w[lo - start:hi - start]
++        if kind == "scales" and src.dtype != torch.float8_e4m3fn:
++            src = src.view(torch.float8_e4m3fn)
++        param.data[lo - p0:hi - p0].copy_(src)
++        if kind == "packed":
++            emb._mbx_rows_loaded = getattr(emb, "_mbx_rows_loaded", 0) + (hi - lo)
++    return {f"ngram_embedding.nvfp4_{kind}", "ngram_embedding.weight"}
++
++
++from ..common.ngram_embedding import _mbx_pa_start_eager  # noqa: E402  MBX 21
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py b/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
+index 2495d8c09f4be9e221b786b50740bbe589c811b1..9cbea0d957119b1222913e11417acbb7a71df1de 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
+@@ -19,7 +19,11 @@ from typing import Any, Literal
+ 
+ import torch
+ 
++from hc_aot import available as has_windows_hc_aot
++from hc_aot import get_kernel as get_windows_hc_aot_kernel
++
+ from vllm.platforms import current_platform
++from vllm.utils.import_utils import has_cutedsl
+ 
+ logger = logging.getLogger(__name__)
+ 
+@@ -60,6 +64,12 @@ class HcDownSiluGemm:
+         if compile_key in self._compiled:
+             return
+ 
++        if has_windows_hc_aot():
++            self._compiled[compile_key] = get_windows_hc_aot_kernel(
++                compile_key, self.rank, self.hc, self.k, self._prefetch_pdl_weights
++            )
++            return
++
+         import cutlass.cute as cute
+         from cutlass import BFloat16
+         from quack.compile_utils import make_fake_tensor
+@@ -209,7 +219,7 @@ def request_hc_down_silu_warmup(
+         k: Input feature size.
+ 
+     """
+-    if not current_platform.has_device_capability(90) or k % 8 != 0:
++    if not (has_cutedsl() or has_windows_hc_aot()) or not current_platform.has_device_capability(90) or k % 8 != 0:
+         return
+     m_set = {int(m) for m in m_values if 1 <= m <= MAX_FUSED_M}
+     # M=1 dispatches to the weight-prefetching PDL variant.
+diff --git a/vllm/models/qwen4_exp/nvidia/ple_layer.py b/vllm/models/qwen4_exp/nvidia/ple_layer.py
+index a595dba18d47d673913cfdd8161f05dbbd15ed09..76a321c004df933edc53400e78ed07bd79da047e 100644
+--- a/vllm/models/qwen4_exp/nvidia/ple_layer.py
++++ b/vllm/models/qwen4_exp/nvidia/ple_layer.py
+@@ -13,6 +13,7 @@ from vllm.config import CacheConfig, ModelConfig, VllmConfig, get_current_vllm_c
+ from vllm.forward_context import get_forward_context
+ from vllm.model_executor.layers.linear import MergedColumnParallelLinear
+ from vllm.model_executor.layers.mamba.abstract import MambaBase
++from vllm.model_executor.layers.mamba.abstract import get_mamba_prefill_checkpoint_alignment  # MBX 58
+ from vllm.model_executor.layers.mamba.mamba_utils import (
+     MambaStateDtypeCalculator,
+     MambaStateShapeCalculator,
+@@ -137,6 +138,15 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
+         nn.init.zeros_(self.conv1d.weight)
+         self.conv1d.weight._no_reinit = True
+         self.kv_cache = (torch.tensor([]),)
++        # MBX 58: prefill checkpoints (mbx_ple_ckpt), align mode + env only.
++        try:
++            from vllm._rtx_spark.recipes.qwen3_8_flash_next.helpers import mbx_ple_ckpt as _mbx_ple_ckpt
++        except ImportError:
++            _mbx_ple_ckpt = None
++        self._mbx_ple_ckpt = _mbx_ple_ckpt
++        self._mbx_ckpt_on = bool(
++            _mbx_ple_ckpt is not None and _mbx_ple_ckpt.ON and cache_config.mamba_cache_mode == "align"
++        )
+         compilation_config = get_current_vllm_config().compilation_config
+         if prefix in compilation_config.static_forward_context:
+             raise ValueError(f"Duplicate layer name: {prefix}")
+@@ -171,8 +181,35 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
+         return True
+ 
+     def get_attn_backend(self) -> type[PleShortConvAttentionBackend]:
++        from vllm.model_executor.layers.mamba.recoverssm_utils import uses_recoverssm
++
++        if uses_recoverssm(self.cache_config, self.num_spec_tokens):
++            from vllm.v1.attention.backends.ple_recoverssm import (
++                PleRecoverSSMAttentionBackend,
++            )
++
++            return PleRecoverSSMAttentionBackend
+         return PleShortConvAttentionBackend
+ 
++    def get_prefill_checkpoint_alignment(self) -> int | None:  # MBX 58
++        return 1 if self._mbx_ckpt_on else None
++
++    def get_kv_cache_spec(self, vllm_config: VllmConfig):  # MBX 58
++        spec = super().get_kv_cache_spec(vllm_config)
++        if not self._mbx_ckpt_on or spec is None:
++            return spec
++        if get_mamba_prefill_checkpoint_alignment(vllm_config) is None:
++            return spec  # another Mamba layer cannot export: stay off, in lockstep with GDN
++        from dataclasses import replace
++
++        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import _checkpoint_grid
++
++        return replace(
++            spec,
++            num_prefill_checkpoint_blocks=1,
++            prefill_checkpoint_alignment=_checkpoint_grid(vllm_config.cache_config),
++        )
++
+     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
+         return MambaStateDtypeCalculator.short_conv_state_dtype(
+             self.model_config.dtype, self.cache_config.mamba_cache_dtype
+@@ -313,6 +350,12 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
+                 has_initial_states=has_initial_states,
+                 token_indices=token_indices_p,
+             )
++            # MBX 58: the window at the checkpoint position, into the checkpoint's own slot.
++            ckpt = getattr(metadata, "mbx_ple_checkpoint", None)
++            if ckpt is not None:
++                self._mbx_ple_ckpt.export(
++                    inputs_p, conv_state, token_indices_p, query_start_loc, ckpt, self.conv_state_len
++                )
+         else:
+             num_decode_rows = (
+                 non_spec_token_indices.numel()
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index 9f0934d5a0c6e5950ea9fbca76459c9434968e26..b27f4a6c31dd3e0a96161f7fb76e049bbbafe998 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -4,6 +4,8 @@
+ 
+ from __future__ import annotations
+ 
++import sys
++
+ from collections.abc import Callable, Iterable
+ from typing import ClassVar, cast
+ 
+@@ -249,7 +251,8 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
+             sinks,
+         )
+         self.kv_cache_dtype = real_kv_cache_dtype
+-        if not is_flash_attn_varlen_func_available():
++        # Windows QSA uses the original sparse Triton path, not FA compute.
++        if not is_flash_attn_varlen_func_available() and sys.platform != "win32":
+             raise NotImplementedError("Qwen4Exp QSA requires FlashAttention")
+         if self.dcp_world_size != 1:
+             raise NotImplementedError(
+@@ -496,7 +499,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         self.use_fused_qsa_prepare = (
+             self.use_fused_qk_norm_rope_gate and self.indexer.use_fused_pre_indexer
+         )
+-        self.fuse_indexer_projection = vllm_config.lora_config is None
++        self.fuse_indexer_projection = vllm_config.lora_config is None and not __import__("os").environ.get("VLLM_FP8_HYBRID", "0").lower() in ("1", "true", "yes")  # MBX 27
+         if self.fuse_indexer_projection:
+             self.index_qk_size = self.indexer.index_qk_proj.output_size
+             self.qkv_proj = Qwen4ExpQSAQKVIndexerLinear(
+diff --git a/vllm/utils/b12x.py b/vllm/utils/b12x.py
+index 144895ab1b8e8eb96663614e584a53080d5de3f6..c54c5af2795555f57e61ba758289fb4a4aa91b6c 100644
+--- a/vllm/utils/b12x.py
++++ b/vllm/utils/b12x.py
+@@ -53,6 +53,27 @@ def has_b12x() -> bool:
+     return _HAS_B12X
+ 
+ 
++def check_b12x_backend_support(backend: ModuleType | None, *, name: str) -> tuple[bool, str | None]:
++    """Safely resolve optional lazy support APIs during capability selection.
++
++    b12x exports lazy attributes: importing the package can succeed while reading
++    is_supported imports CuTe/CUTLASS. Guard that availability boundary as well.
++    Runtime execution and non-import failures still propagate normally.
++    """
++    if backend is None:
++        return False, f"B12X {name} backend is not installed"
++    try:
++        supported = getattr(backend, "is_supported", None)
++        if not callable(supported):
++            return False, f"B12X {name} has no support capability API"
++        if not supported():
++            return False, f"B12X {name} reports unsupported device/dependencies"
++    except ImportError as error:
++        dependency = getattr(error, "name", None) or str(error)
++        return False, f"B12X {name} optional dependency unavailable: {dependency}"
++    return True, None
++
++
+ def _get_submodule(module_name: str) -> ModuleType | None:
+     return _B12X_SUBMODULES.get(module_name)
+ 

@@ -136,5 +136,45 @@ class Fp8BiasAdmissionTest(unittest.TestCase):
         self.assertEqual(len([call for call in calls if isinstance(call, tuple) and call[0] == "debug"]), 1)
 
 
+class NativeMtpInstalledHeadTest(unittest.TestCase):
+    def test_late_install_resolves_only_for_its_instance(self):
+        # The vLLM model source lives in the patch series. Execute the actual
+        # patched method with CPU-only heads, including its lazy-import branch.
+        source = HEAD_SOURCE.parents[4] / "patches/vllm/0003-model-loading-and-gpu-kernels.patch"
+        path = "vllm/models/qwen4_exp/nvidia/mtp.py"
+        diff = source.read_text(encoding="utf8").split(f"diff --git a/{path} b/{path}\n", 1)[1]
+        lines = diff.split("\ndiff --git", 1)[0].splitlines()
+        start = lines.index("     def compute_logits(")
+        body = []
+        for line in lines[start:]:
+            if line.startswith("     def load_weights"):
+                break
+            if line.startswith((" ", "+")):
+                body.append(line[1:])
+        tree = ast.parse("class MTP:\n" + "\n".join(body))
+        env = {"_mbx_dh2": None}
+        exec(compile(tree, str(source), "exec", flags=__future__.annotations.compiler_flag), env)
+        model = env["MTP"]()
+        model.lm_head = "original-weight"
+        model.logits_processor = lambda w, h: ("dense", w, h)
+        compute = model.compute_logits
+        self.assertEqual(compute("hidden"), ("dense", "original-weight", "hidden"))
+        def logits(instance, hidden):
+            return instance._mbx_head2(hidden) if getattr(instance, "_mbx_head2", None) else None
+        helper = ModuleType("vllm._rtx_spark.recipes.qwen3_8_flash_next.helpers.mbx_draft_head2")
+        helper.logits = logits
+        second = env["MTP"]()
+        second.lm_head = model.lm_head
+        second.logits_processor = model.logits_processor
+        model._mbx_head2 = lambda h: ("shortlist", h)
+        with patch.dict(sys.modules, {helper.__name__: helper}):
+            self.assertEqual(compute("hidden"), ("shortlist", "hidden"))
+            self.assertEqual(second.compute_logits("hidden"), ("dense", "original-weight", "hidden"))
+            env["_mbx_dh2"] = helper
+            self.assertEqual(compute("hidden"), ("shortlist", "hidden"))
+            model._mbx_head2 = lambda h: None
+            self.assertEqual(compute("hidden"), ("dense", "original-weight", "hidden"))
+
+
 if __name__ == "__main__":
     unittest.main()

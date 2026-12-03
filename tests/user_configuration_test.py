@@ -18,7 +18,7 @@ from _rtx_spark.kernels import cute, csf
 from _rtx_spark.optimizations import compilation
 from _rtx_spark.recipes import qwen3_8_flash_next as qwen
 from _rtx_spark.recipes.qwen3_8_flash_next import dflash_nvfp4_core as core
-from _rtx_spark.runtime import bootstrap
+from _rtx_spark.runtime import bootstrap, qwen_dual_cache
 from _rtx_spark.runtime.depth import get_depth_helper
 
 
@@ -29,6 +29,7 @@ def _spawn_read(queue, config):
         runtime.configure_engine(config)
         options = config.additional_config["rtx_spark"]
         result = {"model": options["model"], "spawn": os.environ.get("VLLM_WORKER_MULTIPROC_METHOD")}
+        result["dual_draft_cache"] = qwen_dual_cache.enabled()
         if options["model"] == "none":
             result["depth_disabled"] = get_depth_helper(config) is None
         else:
@@ -58,6 +59,7 @@ class UserConfigurationTests(unittest.TestCase):
         self.stack.enter_context(patch.object(qwen, "_depth_projection", None))
         self.stack.enter_context(patch.object(compilation, "_projection", None))
         self.stack.enter_context(patch.object(bootstrap, "_initialized", False))
+        self.stack.enter_context(patch.object(qwen_dual_cache, "_enabled", False))
         os.environ["LOCALAPPDATA"] = str(self.directory / "local")
         self.stack.enter_context(patch.object(runtime, "cache_root", return_value=self.directory / "cache"))
         self.basis = self.directory / "custom.basis.pt"
@@ -106,6 +108,53 @@ class UserConfigurationTests(unittest.TestCase):
         self.assertEqual(os.environ["MBX_DRAFT_HEAD2_K"], "512")
         self.assertTrue(any("sources=" in line and "config" in line for line in logs.output))
 
+    def test_greedy_verify_requires_explicit_opt_in(self):
+        os.environ.pop("MBX_GREEDY_VERIFY", None)
+        self.prepare()
+        self.assertNotIn("MBX_GREEDY_VERIFY", os.environ)
+        for enabled in (True, False):
+            args = self.prepare(optimizations={"greedy_verify": enabled})
+            self.assertEqual(args.additional_config["rtx_spark"]["greedy_verify"], enabled)
+            self.assertEqual(os.environ["MBX_GREEDY_VERIFY"], "1" if enabled else "0")
+
+    def test_default_cache_selection_reaches_spawn_and_clears_for_other_configs(self):
+        args = self.prepare(dual_draft_cache=True, draft_head2_basis=str(self.basis))
+        self.assertTrue(qwen_dual_cache.enabled())
+        self.assertTrue(self.spawn(args)["dual_draft_cache"])
+        self.prepare()
+        self.assertFalse(qwen_dual_cache.enabled())
+        self.prepare(optimizations={"dual_draft_cache": True})
+        runtime.prepare_engine_args(NS(model="unrelated", additional_config={}))
+        self.assertFalse(qwen_dual_cache.enabled())
+        self.assertNotIn(qwen_dual_cache._SPAWN_FLAG, os.environ)
+
+    def test_ple_buffered_setting_preserves_environment_unless_explicit(self):
+        self.prepare()
+        self.assertNotIn("MBX_PLE_NVME_BUFFERED", os.environ)
+        os.environ["MBX_PLE_NVME_BUFFERED"] = "1"
+        self.prepare()
+        self.assertEqual(os.environ["MBX_PLE_NVME_BUFFERED"], "1")
+        for enabled, value in ((False, "0"), (True, "1")):
+            args = self.prepare(optimizations={"ple_buffered": enabled})
+            self.assertEqual(os.environ["MBX_PLE_NVME_BUFFERED"], value)
+            self.assertEqual(args.additional_config["rtx_spark"]["ple_buffered"], enabled)
+
+    def test_batched_draft_query_option_requires_packed_linears(self):
+        self.assertFalse(qwen._validate_options({})["dflash2_fp8_batched_queries"])
+        with self.assertRaisesRegex(ValueError, "requires dflash2_fp8_linears"):
+            qwen._validate_options({"dflash2_fp8_batched_queries": True})
+        options = {"dflash2_fp8_linears": True, "dflash2_fp8_batched_queries": True}
+        self.assertTrue(qwen._validate_options({"optimizations": options})["dflash2_fp8_batched_queries"])
+
+    def test_neural_depth_can_be_capped_below_proposal_width(self):
+        self.prepare(draft_min_depth=5, draft_max_depth=7)
+        policy = json.loads(Path(os.environ["MBX_DEPTH_CFG"]).read_bytes())
+        self.assertEqual((policy["min"], policy["max"]), (5, 7))
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            self.prepare(draft_min_depth=7, draft_max_depth=5)
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            self.prepare(draft_max_depth=8)
+
     def test_environment_precedes_defaults_and_another_preparation_can_change_it(self):
         os.environ.update(MBX_DRAFT_HEAD2=str(self.basis), MBX_DRAFT_HEAD2_K="768",
                           MBX_DRAFT_HEAD2_SCORER="fp8")
@@ -147,7 +196,7 @@ class UserConfigurationTests(unittest.TestCase):
                   additional_config={"rtx_spark": {"model": "none"}})
         runtime.prepare_engine_args(args)
         result = self.spawn(args)
-        self.assertEqual(result, {"model": "none", "spawn": "spawn", "depth_disabled": True})
+        self.assertEqual(result, {"model": "none", "spawn": "spawn", "depth_disabled": True, "dual_draft_cache": False})
         self.assertNotIn("MBX_DEPTH_CFG", os.environ)
 
     def test_unreadable_or_nonobject_external_policy_is_not_silently_replaced(self):

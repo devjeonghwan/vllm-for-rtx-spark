@@ -3,7 +3,7 @@ param(
     [string]$Python = 'python',
     [string]$OutputDirectory = '',
     [string]$CudaRoot = $env:CUDA_PATH,
-    [string]$Components = 'ple,depth,csf,sampling,hc_upmix,tiktoken,llguidance',
+    [string]$Components = 'ple,depth,csf,csf_decode,sampling,hc_upmix,lossless_head,head_fingerprint,tiktoken,llguidance',
     [switch]$Install
 )
 $ErrorActionPreference = 'Stop'

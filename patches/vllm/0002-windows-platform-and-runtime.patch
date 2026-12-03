@@ -1,0 +1,3202 @@
+diff --git a/vllm/__init__.py b/vllm/__init__.py
+index 16101ca245f661a4a03f7bc9c91feefed19b7704..135bc4e51972520af1e352b957509f785a27a2bb 100644
+--- a/vllm/__init__.py
++++ b/vllm/__init__.py
+@@ -6,6 +6,11 @@
+ # version library first.  Such assumption is critical for some customization.
+ from .version import __version__, __version_tuple__  # isort:skip
+ 
++# Configure the native platform before importing vLLM consumers.
++from vllm._rtx_spark.runtime.bootstrap import initialize as _rtx_spark_initialize
++
++_rtx_spark_initialize()
++
+ import typing
+ 
+ # The environment variables override should be imported before any other
+diff --git a/vllm/_version.py b/vllm/_version.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..200e410ecb7328c9272e613d52d1e393385a0cc1
+--- /dev/null
++++ b/vllm/_version.py
+@@ -0,0 +1,4 @@
++"""Version of the pinned Windows ARM64 build."""
++__version__ = version = "0.32.0"
++__version_tuple__ = version_tuple = (0, 32, 0)
++__commit_id__ = commit_id = "5df63a7203cdb9328d824a27b682e77c7b9928be"
+diff --git a/vllm/benchmarks/throughput.py b/vllm/benchmarks/throughput.py
+index 76f6a72fd98a7e4ff1b4bbb780547439eba5b24f..e14b9b46e8eecb34ebdd6e64ccc4605e8e5270e6 100644
+--- a/vllm/benchmarks/throughput.py
++++ b/vllm/benchmarks/throughput.py
+@@ -11,7 +11,15 @@ import warnings
+ from typing import Any
+ 
+ import torch
+-import uvloop
++if os.name == "nt":
++    import winloop as uvloop_impl
++    # Windows does not support fork
++    os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
++
++    # Disable libuv on Windows by default
++    os.environ["USE_LIBUV"] = os.environ.get("USE_LIBUV", "0")
++else:
++    import uvloop as uvloop_impl
+ from tqdm import tqdm
+ from transformers import AutoModelForCausalLM, PreTrainedTokenizerBase
+ 
+@@ -1024,7 +1032,7 @@ def main(args: argparse.Namespace):
+     request_outputs: list[RequestOutput] | None = None
+     if args.backend == "vllm":
+         if args.async_engine:
+-            elapsed_time = uvloop.run(
++            elapsed_time = uvloop_impl.run(
+                 run_vllm_async(
+                     requests,
+                     args.n,
+diff --git a/vllm/collect_env.py b/vllm/collect_env.py
+index 4774daeb3d586e6dc2270872dba24a3db5d17d77..b41c2cf990c26188e792c90cf75585c4ec798542 100644
+--- a/vllm/collect_env.py
++++ b/vllm/collect_env.py
+@@ -301,7 +301,7 @@ def get_xpu_runtime_version():
+ 
+ 
+ def get_pkg_version(run_lambda, pkg):
+-    assert get_platform() == "linux"
++    assert get_platform() == "linux" or get_platform() == "win32"
+ 
+     if pkg in ["vllm_xpu_kernels", "oneccl"]:
+         rc, out, _ = run_lambda(f"pip show {pkg}")
+diff --git a/vllm/compilation/compiler_interface.py b/vllm/compilation/compiler_interface.py
+index a297b0ed956a3f5a870469b3867f7a51354643af..16f806a44f70d2121b4f04930205ffe75eefe0e2 100644
+--- a/vllm/compilation/compiler_interface.py
++++ b/vllm/compilation/compiler_interface.py
+@@ -463,9 +463,20 @@ class InductorAdaptor(CompilerInterface):
+             return
+         # Keep artifacts together unless the caller supplies a Triton cache.
+         inductor_cache = os.path.join(self.base_cache_dir, "inductor_cache")
++        triton_cache = os.path.join(self.base_cache_dir, "triton_cache")
++
++        # VLLM_WINDOWS_MULTIPROCESS_CACHE_ISOLATION SystemPanic/vllm-windows/issues/85
++        # Preserve deterministic per-rank caches on Windows. This prevents
++        # concurrent Triton readers from opening artifacts still locked by a
++        # different worker process.
++        if os.name == "nt":
++            cache_rank = os.environ.get("VLLM_WINDOWS_CACHE_RANK")
++            if cache_rank:
++                inductor_cache = os.path.join(inductor_cache, cache_rank)
++                triton_cache = os.path.join(triton_cache, cache_rank)
++
+         os.makedirs(inductor_cache, exist_ok=True)
+         os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
+-        triton_cache = os.environ.get("TRITON_CACHE_DIR")
+         # A directory assigned by an earlier adaptor is still a model-local
+         # default, rather than a caller override for subsequent models.
+         if triton_cache is None or triton_cache == _last_inductor_triton_cache_dir:
+diff --git a/vllm/compilation/decorators.py b/vllm/compilation/decorators.py
+index 3aad32cc24e37f37edd527aa8f96d54562078430..776db8c7075135f76be66d7e2e0fbcedd144ec93 100644
+--- a/vllm/compilation/decorators.py
++++ b/vllm/compilation/decorators.py
+@@ -572,6 +572,15 @@ def _support_torch_compile(
+             # Hash-level dir; shared across ranks on the same node.
+             self.compilation_config.local_cache_dir = cache_dir
+             inductor_cache = os.path.join(cache_dir, "inductor_cache")
++
++            # VLLM_WINDOWS_MULTIPROCESS_CACHE_ISOLATION SystemPanic/vllm-windows/issues/85
++            # AOT execution and later recompilation must use the same worker-
++            # specific cache selected before model initialization.
++            if os.name == "nt":
++                cache_rank = os.environ.get("VLLM_WINDOWS_CACHE_RANK")
++                if cache_rank:
++                    inductor_cache = os.path.join(inductor_cache, cache_rank)
++
+             os.makedirs(inductor_cache, exist_ok=True)
+             # Process-wide: post-load execution, CUDA-graph capture, and later
+             # autotune/recompile all need to write under {hash}/inductor_cache/.
+diff --git a/vllm/config/cache.py b/vllm/config/cache.py
+index 5eb26726c7189cfd3ee513e8e1bd8eb338e7bb7e..541590f7d40e2eb8f1afd3d84bd14350db2c691d 100644
+--- a/vllm/config/cache.py
++++ b/vllm/config/cache.py
+@@ -212,7 +212,7 @@ class CacheConfig:
+     and mamba_cache_mode 'none'. In align mode flushes are most efficient when
+     mamba_block_size is a multiple of replayssm_buffer_len, but this is not
+     required."""
+-    use_kda_recoverssm: bool = field(default=False, init=False)
++    use_recoverssm: bool = field(default=False, init=False)
+     """Whether Kimi-K3 KDA uses RecoverSSM speculative decode."""
+ 
+     # Will be set after profiling.
+diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
+index 7a16e3d6a046aa7c59f3007983cc3fe291612944..bda3843d8c8abaf96f0f9ba581b0264b0387c96a 100644
+--- a/vllm/config/compilation.py
++++ b/vllm/config/compilation.py
+@@ -1421,10 +1421,15 @@ class CompilationConfig:
+                 f"with {min_cg_attn_backend} backend (support: "
+                 f"{min_cg_support})"
+             )
+-            if self.mode == CompilationMode.VLLM_COMPILE and (
+-                self.splitting_ops_contain_attention()
+-                or self.use_inductor_graph_partition
+-            ):
++            if (
++                self.mode == CompilationMode.VLLM_COMPILE
++                and (
++                    self.splitting_ops_contain_attention()
++                    or self.use_inductor_graph_partition
++                )
++            ) or envs.VLLM_USE_BREAKABLE_CUDAGRAPH:
++                # Breakable CUDA graphs break at the attention kernels at runtime,
++                # with or without torch.compile.
+                 msg += (
+                     "; setting cudagraph_mode=PIECEWISE because "
+                     "attention is compiled piecewise"
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index f27c8418ab4df614a32affb9b34a30ac6f734604..8df1866ae129f277f5bb482fd8a412b448c64e5f 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -71,6 +71,13 @@ else:
+ 
+ logger = init_logger(__name__)
+ 
++# Architectures whose GDN (and PLE) layers run RecoverSSM under --use-replayssm.
++_QWEN4EXP_RECOVERSSM_ARCHS = (
++    "Qwen4ExpForCausalLM",
++    "Qwen4ExpForConditionalGeneration",
++    "Qwen4ExpMTP",
++)
++
+ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
+     {
+         "DeepseekV32MTPModel",
+@@ -1413,6 +1420,11 @@ class VllmConfig:
+ 
+     def __post_init__(self):
+         """Verify configs are valid & consistent with each other."""
++        from vllm._rtx_spark.optimizations.compilation import (
++            prepare_compilation_policy,
++        )
++
++        prepare_compilation_policy(self)
+         # To give each torch profile run a unique instance name.
+         self.instance_id = f"{time.time_ns()}"
+ 
+@@ -3318,22 +3330,23 @@ class VllmConfig:
+     @model_validator(mode="after")
+     def validate_mamba_cached_kernel(self) -> "VllmConfig":
+         if not self.cache_config.use_replayssm:
+-            self.cache_config.use_kda_recoverssm = False
++            self.cache_config.use_recoverssm = False
+             return self
+ 
+-        kda_architectures = (
++        recoverssm_architectures = (
+             "KimiLinearForCausalLM",
+             "KimiK3ForConditionalGeneration",
++            *_QWEN4EXP_RECOVERSSM_ARCHS,
+         )
+-        is_kda_model = (
++        is_recoverssm_model = (
+             self.model_config is not None
+-            and self.model_config.architecture in kda_architectures
++            and self.model_config.architecture in recoverssm_architectures
+         )
+-        self.cache_config.use_kda_recoverssm = (
+-            self.num_speculative_tokens > 0 and is_kda_model
++        self.cache_config.use_recoverssm = (
++            self.num_speculative_tokens > 0 and is_recoverssm_model
+         )
+         use_mamba_replayssm_spec = (
+-            self.num_speculative_tokens > 0 and not self.cache_config.use_kda_recoverssm
++            self.num_speculative_tokens > 0 and not self.cache_config.use_recoverssm
+         )
+ 
+         if self.model_config is not None and not self.model_config.supports_replayssm:
+@@ -3341,6 +3354,17 @@ class VllmConfig:
+                 "--use-replayssm is not supported for architecture "
+                 f"{self.model_config.architecture!r}"
+             )
++        if (
++            self.model_config is not None
++            and self.model_config.architecture in _QWEN4EXP_RECOVERSSM_ARCHS
++            and not self.cache_config.use_recoverssm
++        ):
++            # Qwen4Exp's GDN and PLE layers have no plain ReplaySSM path; with them the
++            # flag selects RecoverSSM, which needs speculative decoding.
++            raise ValueError(
++                "--use-replayssm on Qwen4Exp selects GDN RecoverSSM and requires "
++                "speculative decoding (num_speculative_tokens > 0)"
++            )
+         if (
+             self.mamba_config.backend == MambaBackendEnum.FLASHINFER
+             and self.cache_config.replayssm_buffer_len > 16
+@@ -3348,7 +3372,7 @@ class VllmConfig:
+             raise ValueError(
+                 "FlashInfer ReplaySSM requires --replayssm-buffer-len <= 16"
+             )
+-        if self.cache_config.use_kda_recoverssm:
++        if self.cache_config.use_recoverssm:
+             if self.mamba_config.enable_stochastic_rounding:
+                 raise ValueError(
+                     "RecoverSSM supports bfloat16/float32 "
+diff --git a/vllm/distributed/device_communicators/shm_broadcast.py b/vllm/distributed/device_communicators/shm_broadcast.py
+index c5180d68a3c46162810b2572a99dd30fa5caa3b4..35ff06491bbc04cc4d89826813b6a7b4182749c7 100644
+--- a/vllm/distributed/device_communicators/shm_broadcast.py
++++ b/vllm/distributed/device_communicators/shm_broadcast.py
+@@ -17,6 +17,7 @@ from pickle import PickleBuffer
+ from typing import TYPE_CHECKING, Any, cast
+ from unittest.mock import patch
+ 
++import os
+ import torch
+ import torch.distributed as dist
+ import zmq
+@@ -38,10 +39,12 @@ from vllm.platforms import current_platform
+ from vllm.utils.cpu_resource_utils import check_cgroup_memory_available
+ from vllm.utils.network_utils import (
+     get_ip,
++    get_open_port, #win32 import
+     get_open_zmq_inproc_path,
+     get_open_zmq_ipc_path,
+     is_valid_ipv6_address,
+ )
++from vllm.v1.utils import get_engine_client_zmq_addr #win32 import
+ 
+ logger = init_logger(__name__)
+ 
+@@ -528,14 +531,22 @@ class MessageQueue:
+             # message. otherwise, we will only receive the first subscription
+             # see http://api.zeromq.org/3-3:zmq-setsockopt for more details
+             self.local_socket.setsockopt(XPUB_VERBOSE, True)
+-            local_subscribe_addr = get_open_zmq_ipc_path()
++            if sys.platform == "win32":
++                local_subscribe_addr = get_engine_client_zmq_addr(
++                    False, os.getenv("VLLM_HOST", "127.0.0.1"), get_open_port()
++                )
++                local_notify_addr = get_engine_client_zmq_addr(
++                    False, os.getenv("VLLM_HOST", "127.0.0.1"), get_open_port()
++                )
++            else:
++                local_subscribe_addr = get_open_zmq_ipc_path()
++                # Create the notification side of the SpinCondition
++                local_notify_addr = get_open_zmq_ipc_path()
++
+             logger.debug("Binding to %s", local_subscribe_addr)
+             self.local_socket.bind(local_subscribe_addr)
+ 
+             self.current_idx = 0
+-
+-            # Create the notification side of the SpinCondition
+-            local_notify_addr = get_open_zmq_ipc_path()
+             self._spin_condition = SpinCondition(
+                 is_reader=False, context=context, notify_address=local_notify_addr
+             )
+diff --git a/vllm/distributed/parallel_state.py b/vllm/distributed/parallel_state.py
+index fea0c4e3c78395a01efb09dec9c2d681a9f8a86b..9bc9fdf6e8527729f83a925bd51e35583f52ddc0 100644
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -36,6 +36,8 @@ from math import gcd
+ from multiprocessing import shared_memory
+ from typing import TYPE_CHECKING, Any, Protocol
+ from unittest.mock import patch
++from urllib.parse import urlsplit
++from urllib.request import url2pathname
+ 
+ import torch
+ import torch.distributed
+@@ -1211,6 +1213,16 @@ class GroupCoordinator:
+         handles: list[Handle] = [self.isend_object(metadata_list, dst=dst)]
+ 
+         sent_tensors: list[torch.Tensor] = []
++        # Check if we need to use pynccl for CUDA tensors because
++        # torch.distributed NCCL backend is not available (e.g. on Windows).
++        _use_pynccl = (
++            self.device_communicator is not None
++            and self.device_communicator.pynccl_comm is not None
++            and not self.device_communicator.pynccl_comm.disabled
++            and torch.distributed.get_backend(group) != "nccl"
++        )
++        if _use_pynccl:
++            self.device_communicator.pynccl_comm.group_start()
+         for key, tensor in zip(tensor_keys, tensor_list):
+             if tensor.numel() == 0:
+                 continue
+@@ -1220,13 +1232,17 @@ class GroupCoordinator:
+             ):
+                 tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
+ 
+-            comm_group = metadata_group if tensor.is_cpu else group
+-            handle = torch.distributed.isend(
+-                tensor, dst=self.ranks[dst], group=comm_group
+-            )
+-            if tensor.is_cuda:
++            if _use_pynccl and tensor.is_cuda:
++                self.device_communicator.pynccl_comm.send(tensor, dst)
+                 tensor.record_stream(torch.cuda.current_stream(tensor.device))
+-            handles.append(handle)
++            else:
++                comm_group = metadata_group if tensor.is_cpu else group
++                handle = torch.distributed.isend(
++                    tensor, dst=self.ranks[dst], group=comm_group
++                )
++                if tensor.is_cuda:
++                    tensor.record_stream(torch.cuda.current_stream(tensor.device))
++                handles.append(handle)
+             sent_tensors.append(tensor)
+ 
+         # Self-retain for fire-and-forget callers: keep the handles and
+@@ -1241,6 +1257,9 @@ class GroupCoordinator:
+             self._pending_isends = pending = deque()
+         pending.append((handles, sent_tensors))
+ 
++        if _use_pynccl:
++            self.device_communicator.pynccl_comm.group_end()
++
+         return handles
+ 
+     def recv_tensor_dict(
+@@ -1320,6 +1339,16 @@ class GroupCoordinator:
+         handles: list[Handle] = []
+         postprocess: list[Callable[[], None]] = []
+ 
++        # Check if we need to use pynccl for CUDA tensors because
++        # torch.distributed NCCL backend is not available (e.g. on Windows).
++        _use_pynccl = (
++            self.device_communicator is not None
++            and self.device_communicator.pynccl_comm is not None
++            and not self.device_communicator.pynccl_comm.disabled
++            and torch.distributed.get_backend(group) != "nccl"
++        )
++        if _use_pynccl:
++            self.device_communicator.pynccl_comm.group_start()
+         for key, value in recv_metadata_list:
+             if isinstance(value, TensorMetadata):
+                 full_tensor = torch.empty(
+@@ -1336,11 +1365,15 @@ class GroupCoordinator:
+                     slice_tensor = full_tensor.reshape(all_gather_size, -1)[
+                         all_gather_rank
+                     ]
+-                    comm_group = metadata_group if slice_tensor.is_cpu else group
+-                    handle = torch.distributed.irecv(
+-                        slice_tensor, src=self.ranks[src], group=comm_group
+-                    )
+-                    handles.append(handle)
++                    if _use_pynccl and slice_tensor.is_cuda:
++                        self.device_communicator.pynccl_comm.recv(
++                            slice_tensor, src)
++                    else:
++                        comm_group = metadata_group if slice_tensor.is_cpu else group
++                        handle = torch.distributed.irecv(
++                            slice_tensor, src=self.ranks[src], group=comm_group
++                        )
++                        handles.append(handle)
+ 
+                     def _postprocess(
+                         key: str = key,
+@@ -1356,14 +1389,20 @@ class GroupCoordinator:
+                     postprocess.append(_postprocess)
+                     tensor_dict[key] = slice_tensor
+                 else:
+-                    comm_group = metadata_group if full_tensor.is_cpu else group
+-                    handle = torch.distributed.irecv(
+-                        full_tensor, src=self.ranks[src], group=comm_group
+-                    )
+-                    handles.append(handle)
++                    if _use_pynccl and full_tensor.is_cuda:
++                        self.device_communicator.pynccl_comm.recv(
++                            full_tensor, src)
++                    else:
++                        comm_group = metadata_group if full_tensor.is_cpu else group
++                        handle = torch.distributed.irecv(
++                            full_tensor, src=self.ranks[src], group=comm_group
++                        )
++                        handles.append(handle)
+                     tensor_dict[key] = full_tensor
+             else:
+                 tensor_dict[key] = value
++        if _use_pynccl:
++            self.device_communicator.pynccl_comm.group_end()
+ 
+         return tensor_dict, handles, postprocess
+ 
+@@ -1926,8 +1965,10 @@ def init_distributed_environment(
+             backend = "gloo"
+         store = world_pg_store
+         if store is None and distributed_init_method.startswith("file://"):
++            uri = urlsplit(distributed_init_method)
++            filename = f"//{uri.netloc}{uri.path}" if uri.netloc else uri.path
+             store = torch.distributed.FileStore(
+-                distributed_init_method.removeprefix("file://"), world_size
++                url2pathname(filename), world_size
+             )
+         if envs.VLLM_DISTRIBUTED_USE_SPLIT_GROUP:
+             # split_group needs local_rank early to compute device_id for
+diff --git a/vllm/distributed/utils.py b/vllm/distributed/utils.py
+index 3618361f2a66401d3406f7b3b520891f8ec7234d..91b9a6f7b5c82b2ad79c154f955958ecb1c2601b 100644
+--- a/vllm/distributed/utils.py
++++ b/vllm/distributed/utils.py
+@@ -38,7 +38,7 @@ logger = init_logger(__name__)
+ # We prefer to use os.sched_yield as it results in tighter polling loops,
+ # measured to be around 3e-7 seconds. However on earlier versions of Python
+ # os.sched_yield() does not release the GIL, so we fall back to time.sleep(0)
+-USE_SCHED_YIELD = sys.version_info[:3] >= (3, 11, 1)
++USE_SCHED_YIELD = sys.platform != "win32" and sys.version_info[:3] >= (3, 11, 1)
+ 
+ 
+ def sched_yield():
+diff --git a/vllm/engine/arg_utils.py b/vllm/engine/arg_utils.py
+index ea628467e0b3609014a4a74b1dda49737263a306..15860cb17ad93e59bcf1a451b48e3c6fb182edba 100644
+--- a/vllm/engine/arg_utils.py
++++ b/vllm/engine/arg_utils.py
+@@ -2211,6 +2211,10 @@ class EngineArgs:
+ 
+         NOTE: If VllmConfig is incompatible, we raise an error.
+         """
++        from vllm._rtx_spark.runtime import prepare_engine_args
++
++        prepare_engine_args(self)
++
+         logging_config = self.create_logging_config()
+         configure_logging_if_needed(logging_config)
+ 
+@@ -2869,6 +2873,10 @@ class EngineArgs:
+             shutdown_timeout=self.shutdown_timeout,
+         )
+ 
++        from vllm._rtx_spark.runtime import configure_engine
++
++        configure_engine(config, engine_args=self)
++
+         return config
+ 
+     def _check_feature_supported(self):
+diff --git a/vllm/envs.py b/vllm/envs.py
+index a2b46030772f3845009fd837b5b55f6df1d11641..f786c580ae44a61ed9fb07fefb1078f1a1100302 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -11,6 +11,8 @@ import uuid
+ from collections.abc import Callable
+ from typing import TYPE_CHECKING, Any, Literal
+ 
++DEFAULT_MP_METHOD = "fork" if sys.platform != "win32" else "spawn"
++
+ if TYPE_CHECKING:
+     VLLM_HOST_IP: str = ""
+     VLLM_PORT: int | None = None
+@@ -67,7 +69,7 @@ if TYPE_CHECKING:
+     VLLM_USE_RAY_V2_EXECUTOR_BACKEND: bool = False
+     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
+     VLLM_XLA_USE_SPMD: bool = False
+-    VLLM_WORKER_MULTIPROC_METHOD: Literal["fork", "spawn"] = "fork"
++    VLLM_WORKER_MULTIPROC_METHOD: Literal["fork", "spawn"] = DEFAULT_MP_METHOD
+     VLLM_ASSETS_CACHE: str = os.path.join(VLLM_CACHE_ROOT, "assets")
+     VLLM_ASSETS_CACHE_MODEL_CLEAN: bool = False
+     VLLM_IMAGE_FETCH_TIMEOUT: int = 5
+@@ -954,7 +956,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     # Use dedicated multiprocess context for workers.
+     # Both spawn and fork work
+     "VLLM_WORKER_MULTIPROC_METHOD": env_with_choices(
+-        "VLLM_WORKER_MULTIPROC_METHOD", "fork", ["spawn", "fork"]
++        "VLLM_WORKER_MULTIPROC_METHOD", DEFAULT_MP_METHOD, ["spawn", "fork"]
+     ),
+     # Path to the cache for storing downloaded assets
+     "VLLM_ASSETS_CACHE": lambda: os.path.expanduser(
+diff --git a/vllm/logger.py b/vllm/logger.py
+index 6a5e994601ab2b113482023c3a425bc15f32b033..febf72825416bfe64136863e2a6e0c2afb05788e 100644
+--- a/vllm/logger.py
++++ b/vllm/logger.py
+@@ -274,7 +274,9 @@ def _configure_vllm_root_logger(config: "LoggingConfig | None" = None) -> None:
+             formatter["class"] = "vllm.logging_utils.NewLineFormatter"
+ 
+     if logging_config:
+-        dictConfig(logging_config)
++        from vllm._rtx_spark.runtime.logging import with_file_handler_encoding
++
++        dictConfig(with_file_handler_encoding(logging_config))
+ 
+     # Transformers uses httpx to access the Hugging Face Hub. httpx is quite verbose,
+     # so we set its logging level to WARNING when vLLM's logging level is INFO.
+diff --git a/vllm/platforms/interface.py b/vllm/platforms/interface.py
+index 3df44a927531db6dfa15393224883140cce5a01b..3034d7bc1a0c34e18f29e6da63ac023bb3a3a550 100644
+--- a/vllm/platforms/interface.py
++++ b/vllm/platforms/interface.py
+@@ -947,6 +947,9 @@ class Platform:
+         from math import lcm
+ 
+         from vllm.config.vllm import set_current_vllm_config
++        from vllm.model_executor.layers.mamba.abstract import (
++            get_mamba_prefill_checkpoint_alignment,
++        )
+         from vllm.model_executor.models import ModelRegistry
+         from vllm.utils.math_utils import cdiv
+         from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+@@ -1080,6 +1083,12 @@ class Platform:
+                 # For hybrid MLA/Mamba models, make the manager block size a
+                 # multiple of 128 so split kernel blocks keep that invariant.
+                 kernel_block_alignment_size = max(kernel_block_alignment_size, 128)
++        if cache_config.mamba_cache_mode == "align":
++            # Internal prefill checkpoints land on block boundaries.
++            kernel_block_alignment_size = lcm(
++                kernel_block_alignment_size,
++                get_mamba_prefill_checkpoint_alignment(vllm_config) or 1,
++            )
+ 
+         # Use minimum block size that satisfies both backend alignment and
+         # mamba page size compatibility
+diff --git a/vllm/utils/mem_utils.py b/vllm/utils/mem_utils.py
+index 1b449058b27d615895d814699bcae75063f39e3b..cf0474cdba671f68828d3ae3207b51e379eb1e7f 100644
+--- a/vllm/utils/mem_utils.py
++++ b/vllm/utils/mem_utils.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import contextlib
+ import gc
++import sys
+ import time
+ from collections.abc import Generator
+ from dataclasses import dataclass, field
+@@ -141,7 +142,9 @@ class MemorySnapshot:
+         self.torch_allocated = stats.get("allocated_bytes.all.current", 0)
+ 
+         self.free_memory, self.total_memory = torch.accelerator.get_memory_info(device)
+-        if current_platform.is_integrated_gpu(device.index):
++        # Windows reports a separate CPU-visible pool; retain the CUDA budget.
++        if (current_platform.is_integrated_gpu(device.index)
++                and sys.platform != "win32"):
+             # On UMA (Unified Memory Architecture) platforms where CPU and
+             # GPU share physical memory (e.g. GH200, DGX Spark, Jetson Orin),
+             # cudaMemGetInfo underreports free memory because it does not
+diff --git a/vllm/utils/system_utils.py b/vllm/utils/system_utils.py
+index a15dbf3c6cdf2a85a6186843a1d09acda8f010f6..cc18ff2484825160f37384acf24a906fcd813e59 100644
+--- a/vllm/utils/system_utils.py
++++ b/vllm/utils/system_utils.py
+@@ -227,11 +227,11 @@ def kill_process_tree(pid: int):
+                 child.name(),
+                 child.pid,
+             )
+-            os.kill(child.pid, signal.SIGKILL)
++            os.kill(child.pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+ 
+     # Finally kill the parent
+     with contextlib.suppress(ProcessLookupError):
+-        os.kill(pid, signal.SIGKILL)
++        os.kill(pid, signal.SIGTERM if os.name == "nt" else signal.SIGKILL)
+ 
+ 
+ # Resource utilities
+@@ -269,21 +269,68 @@ def find_loaded_library(lib_name: str) -> str | None:
+     shared libraries loaded by the process. We can use this file to find the path of the
+     loaded library.
+     """  # noqa
+-    # Match the mapped file's name, not the whole line: an unrelated library
+-    # whose name merely contains lib_name (e.g. TileLang's libcudart_stub.so
+-    # when looking for libcudart) or a directory component containing it must
+-    # not win. Legitimate filenames are {lib_name}.so[.*] or a name-mangled
+-    # {lib_name}-<hash>.so[.*], and /proc/self/maps is ordered by mapping
+-    # address rather than load order, so a substring hit is a
+-    # nondeterministic hijack.
+-    with open("/proc/self/maps") as f:
+-        for line in f:
+-            start = line.find("/")
+-            if start == -1:
+-                continue
+-            path = line[start:].strip()
+-            filename = path.rsplit("/", maxsplit=1)[-1]
+-            if filename.startswith((f"{lib_name}.", f"{lib_name}-")):
+-                return path
+-    # the library is not loaded in the current process
+-    return None
++    path = None
++    if os.name != "nt":
++        # Match the mapped file's name, not the whole line: an unrelated library
++        # whose name merely contains lib_name (e.g. TileLang's libcudart_stub.so
++        # when looking for libcudart) or a directory component containing it must
++        # not win. Legitimate filenames are {lib_name}.so[.*] or a name-mangled
++        # {lib_name}-<hash>.so[.*], and /proc/self/maps is ordered by mapping
++        # address rather than load order, so a substring hit is a
++        # nondeterministic hijack.
++        with open("/proc/self/maps") as f:
++            found_line = None
++            for line in f:
++                start = line.find("/")
++                if start == -1:
++                    continue
++                path = line[start:].strip()
++                filename = path.rsplit("/", maxsplit=1)[-1]
++                if filename.startswith((f"{lib_name}.", f"{lib_name}-")):
++                    found_line = line
++                    break
++            if found_line is None:
++                # the library is not loaded in the current process
++                return None
++    elif "cudart" in lib_name:
++        import torch
++        cudart_path = os.getenv("VLLM_CUDART_SO_PATH", None)
++        if cudart_path is None:
++            cuda_path = None
++            if os.environ.get("CUDA_HOME", None):
++                cuda_path = os.environ.get("CUDA_HOME")
++            elif os.environ.get("CUDA_ROOT", None):
++                cuda_path = os.environ.get("CUDA_ROOT")
++            elif os.environ.get("CUDA_PATH"):
++                cuda_path = os.environ.get("CUDA_PATH", None)
++
++            cuda_major_version = torch.version.cuda.split(
++                '.')[0] if torch.version.cuda else "12"
++            if cuda_major_version < "12":
++                cuda_major_version += "0"
++            if cuda_path:
++                dll_bin_path = os.path.join(cuda_path, "bin")
++                if os.path.exists(os.path.join(cuda_path, "bin", "x64")):
++                    dll_bin_path = os.path.join(cuda_path, "bin", "x64")
++                cudart_path = os.path.abspath(
++                    os.path.join(dll_bin_path, f"cudart64_{cuda_major_version}.dll"))
++            else:
++                from shutil import which
++                nvcc_path = which("nvcc")
++                if nvcc_path:
++                    cudart_path = os.path.abspath(
++                        os.path.join(nvcc_path, f"cudart64_{cuda_major_version}.dll"))
++            if cudart_path:
++                os.environ["VLLM_CUDART_SO_PATH"] = cudart_path
++                logger.info('VLLM_CUDART_SO_PATH resolved to %s', cudart_path)
++            else:
++                raise ValueError(
++                    'VLLM_CUDART_SO_PATH is not set. '
++                    'VLLM_CUDART_SO_PATH need to be set with the absolute path '
++                    'to cudart dll on Windows (for example, set '
++                    'VLLM_CUDART_SO_PATH=C:\\CUDA\\v12.4\\bin\\cudart64_12.dll)'
++                )
++    elif "cumem_allocator" in lib_name:
++        path = os.path.join(os.path.dirname(__file__), '..',
++                            'cumem_allocator.pyd')
++    return path
+diff --git a/vllm/v1/attention/backends/fa_utils.py b/vllm/v1/attention/backends/fa_utils.py
+index a20d825b9eb1a75cbe626574d8ce3750917679b1..6e6e51035bb6298e9ef8a0db97c7c2561c7bdf62 100644
+--- a/vllm/v1/attention/backends/fa_utils.py
++++ b/vllm/v1/attention/backends/fa_utils.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import sys
+ from typing import Any
+ 
+ import vllm.envs as envs
+@@ -18,14 +19,25 @@ FA4_HD256_PAGE_SIZE = 128
+ # This module-level flag avoids repeated import attempts and ensures
+ # consistent behavior (similar to IS_AITER_FOUND in _aiter_ops.py).
+ _ROCM_FLASH_ATTN_AVAILABLE = False
++_CUDA_FLASH_ATTN_AVAILABLE = False
+ 
+ if current_platform.is_cuda():
+     from vllm._custom_ops import reshape_and_cache_flash
+-    from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
+-        compile_flash_attn_varlen_func_from_specs,
+-        flash_attn_varlen_func,
+-        get_scheduler_metadata,
+-    )
++    try:
++        from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
++            compile_flash_attn_varlen_func_from_specs,
++            flash_attn_varlen_func,
++            get_scheduler_metadata,
++        )
++        _CUDA_FLASH_ATTN_AVAILABLE = True
++    except ImportError:
++        if sys.platform != "win32":
++            raise
++        # Allow original QSA metadata/KV ops to import without pretending FA exists.
++        compile_flash_attn_varlen_func_from_specs = None
++        flash_attn_varlen_func = None
++        get_scheduler_metadata = None
++        _CUDA_FLASH_ATTN_AVAILABLE = False
+ 
+ elif current_platform.is_xpu():
+     from vllm import _custom_ops as ops
+@@ -365,8 +377,9 @@ def is_flash_attn_varlen_func_available() -> bool:
+         bool: True if a working flash_attn_varlen_func implementation is available.
+ 
+     """
+-    if current_platform.is_cuda() or current_platform.is_xpu():
+-        # CUDA and XPU always have flash_attn_varlen_func available
++    if current_platform.is_cuda():
++        return _CUDA_FLASH_ATTN_AVAILABLE
++    if current_platform.is_xpu():
+         return True
+ 
+     if current_platform.is_rocm():
+diff --git a/vllm/v1/attention/backends/flash_attn.py b/vllm/v1/attention/backends/flash_attn.py
+index 6e906bc520c49e90bc6658c4a189b54215e5e28e..27027e728a7859c9d18530f43ab96133c7c7a067 100644
+--- a/vllm/v1/attention/backends/flash_attn.py
++++ b/vllm/v1/attention/backends/flash_attn.py
+@@ -10,6 +10,8 @@ from typing import Any, ClassVar
+ import numpy as np
+ import torch
+ 
++from vllm._custom_ops import reshape_and_cache_flash
++
+ from vllm.model_executor.layers.attention import Attention
+ from vllm.model_executor.warmup.jit_warmup import VllmJitKernel, WarmupChoices
+ from vllm.platforms import current_platform
+@@ -51,7 +53,6 @@ if is_flash_attn_varlen_func_available():
+         flash_attn_supports_sinks,
+         flash_attn_varlen_func,
+         get_scheduler_metadata,
+-        reshape_and_cache_flash,
+     )
+ import vllm.envs as envs
+ from vllm.config import (
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index 7d4f2d5a2b44fd0d104c0ae0415a4f46d000bf18..ed180651ef280478e60dda27696135a6d4d3765e 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -863,11 +863,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
+                 # mamba: its finder never drops (draft models have no mamba
+                 # layers), so the hit would grow past the candidate.
+                 if drop_eagle_block and not isinstance(spec, MambaSpec):
+-                    eagle_margin = eagle_proof_margin(
+-                        group_block_size,
+-                        self.hash_block_size,
+-                        self.enable_partial_hash_hits
+-                        and manager_cls.supports_fine_grained_hash_lookup,
++                    eagle_margin = manager_cls.eagle_drop_tokens(
++                        group_block_size, self._cache_hit_alignment_tokens
+                     )
+                     _max_length = min(
+                         curr_hit_length + eagle_margin,
+@@ -949,11 +946,8 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
+             manager = self.single_type_managers[group_ids[0]]
+             lookup_length = max_cache_hit_length
+             if use_eagle and not isinstance(spec, MambaSpec):
+-                eagle_margin = eagle_proof_margin(
+-                    manager.block_size,
+-                    self.hash_block_size,
+-                    self.enable_partial_hash_hits
+-                    and manager_cls.supports_fine_grained_hash_lookup,
++                eagle_margin = manager_cls.eagle_drop_tokens(
++                    manager.block_size, self._cache_hit_alignment_tokens
+                 )
+                 lookup_length = min(
+                     max_cache_hit_length + eagle_margin,
+diff --git a/vllm/v1/engine/__init__.py b/vllm/v1/engine/__init__.py
+index 1b14b08246aa4265849eb8ac393efbad3e741a6b..93d2d3a91ec989c3c53106f6db5537fcd1823ebe 100644
+--- a/vllm/v1/engine/__init__.py
++++ b/vllm/v1/engine/__init__.py
+@@ -159,6 +159,7 @@ class EngineCoreRequest(
+ 
+     session_id: str | None = None
+     kv_hints: KvHintsEnvelope | None = None
++    rtx_frontend_scope: int = 0
+ 
+     @property
+     def params(self) -> SamplingParams | PoolingParams:
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 35cc8cc1860cb3a164086f7ed44dea46785e8f30..1ca6bb146c9ceb17bb599e401705fac849914615 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
++from vllm._rtx_spark import dual_cohort
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import gc
+ import os
+@@ -545,6 +546,10 @@ class EngineCore:
+                 "Disabling ECTransfer for this request."
+             )
+ 
++        if dual_cohort.enabled():
++            dual_cohort.switch_before_admission(self, request)
++            from vllm._rtx_spark import shared_prefix
++            shared_prefix.mark(self, request)
+         self.scheduler.add_request(request)
+         if request.abort_immediately:
+             # Immediately abort so the connector's request_finished hook runs
+@@ -1391,6 +1396,8 @@ class EngineCoreProc(EngineCore):
+     def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
+         """Launch EngineCore busy loop in background process."""
+         vllm_config: VllmConfig = kwargs["vllm_config"]
++        windows_shutdown_request = kwargs.pop("_windows_shutdown_request", None)
++        windows_shutdown_complete = kwargs.pop("_windows_shutdown_complete", None)
+         if logging_config := getattr(vllm_config, "logging_config", None):
+             configure_logging(logging_config)
+ 
+@@ -1482,6 +1489,7 @@ class EngineCoreProc(EngineCore):
+                 engine_core = EngineCoreProc(*args, engine_index=dp_rank, **kwargs)
+ 
+             assert engine_core is not None
++            engine_core._windows_shutdown_request = windows_shutdown_request
+ 
+             # Apply a signal received during construction before entering the
+             # loop. run_busy_loop calls _handle_shutdown first, so the loop exits
+@@ -1519,6 +1527,8 @@ class EngineCoreProc(EngineCore):
+                 signal_callback.stop()
+             if engine_core is not None:
+                 engine_core.shutdown()
++                if windows_shutdown_complete is not None:
++                    windows_shutdown_complete.set()
+             if clean_shutdown:
+                 from vllm.platforms import current_platform
+ 
+@@ -1572,6 +1582,9 @@ class EngineCoreProc(EngineCore):
+ 
+     def _process_input_queue(self):
+         """Exits when an engine step needs to be performed."""
++        if dual_cohort.enabled():
++            from vllm._rtx_spark import ingress_handoff
++            ingress_handoff.resume(self,dual_cohort.handle_idle_input)
+         waited = False
+         while not self.has_work() and self.is_running():
+             # Notify callbacks waiting for engine to become idle.
+@@ -1585,9 +1598,22 @@ class EngineCoreProc(EngineCore):
+                     waited = True
+             block = self.process_input_queue_block
+             try:
+-                req = self.input_queue.get(block=block)
+-                self._handle_client_request(*req)
++                stop = getattr(self, "_windows_shutdown_request", None)
++                if block and stop is not None:
++                    if stop.is_set():
++                        self.shutdown_state = EngineShutdownState.REQUESTED
++                        break
++                    req = self.input_queue.get(timeout=0.1)
++                else:
++                    req = self.input_queue.get(block=block)
++                if dual_cohort.enabled():
++                    if ingress_handoff.dispatch(self,req,EngineCoreRequestType.ADD,dual_cohort.handle_idle_input):
++                        return
++                else:
++                    self._handle_client_request(*req)
+             except queue.Empty:
++                if block and stop is not None:
++                    continue
+                 break
+             if not block:
+                 break
+@@ -1598,7 +1624,11 @@ class EngineCoreProc(EngineCore):
+         # Handle any more client requests.
+         while not self.input_queue.empty():
+             req = self.input_queue.get_nowait()
+-            self._handle_client_request(*req)
++            if dual_cohort.enabled():
++                if ingress_handoff.dispatch(self,req,EngineCoreRequestType.ADD,dual_cohort.handle_idle_input):
++                    return
++            else:
++                self._handle_client_request(*req)
+ 
+     def _process_engine_step(self) -> bool:
+         """Called only when there are unfinished local requests."""
+@@ -1624,6 +1654,14 @@ class EngineCoreProc(EngineCore):
+             callback(self)
+ 
+     def _handle_shutdown(self) -> bool:
++        stop = getattr(self, "_windows_shutdown_request", None)
++        if (getattr(self,"_ingress_held",None) is not None and
++                (self.shutdown_state != EngineShutdownState.RUNNING or (stop is not None and stop.is_set()))):
++            message, _ = self._ingress_held
++            self._ingress_held = None
++            self._handle_client_request(*message)
++        if stop is not None and stop.is_set() and self.shutdown_state == EngineShutdownState.RUNNING:
++            self.shutdown_state = EngineShutdownState.REQUESTED
+         # Check if shutdown was requested and handle it
+         if self.shutdown_state == EngineShutdownState.RUNNING:
+             return True
+diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
+index dccc8cba5368718b4cb5a0842680ee7b2c973198..ab50389688c7964f3888d0bc6011b1b154858ce6 100644
+--- a/vllm/v1/engine/core_client.py
++++ b/vllm/v1/engine/core_client.py
+@@ -1,7 +1,9 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from vllm._rtx_spark import frontend_routing_hint
+ import asyncio
+ import contextlib
++import os
+ import queue
+ import sys
+ import uuid
+@@ -735,8 +737,17 @@ class MPClient(EngineCoreClient):
+             # Wait for ready messages from each engine on the input socket.
+             identities = set(self.core_engines)
+             sync_input_socket = zmq.Socket.shadow(self.input_socket)
++            windows_startup = None
++            if os.name == "nt":
++                from vllm.v1.engine.windows_startup import WindowsStartupWait
++                windows_startup = WindowsStartupWait(VLLM_ENGINE_READY_TIMEOUT_S)
+             while identities:
+-                if not sync_input_socket.poll(
++                if windows_startup is not None:
++                    if not windows_startup.poll(
++                        sync_input_socket, VLLM_ENGINE_READY_TIMEOUT_S * 1000,
++                        manager=self.resources.engine_manager):
++                        continue
++                elif not sync_input_socket.poll(
+                     timeout=VLLM_ENGINE_READY_TIMEOUT_S * 1000  # convert to ms
+                 ):
+                     raise TimeoutError(
+@@ -761,11 +772,19 @@ class MPClient(EngineCoreClient):
+             success = True
+         finally:
+             if not success:
+-                self._finalizer()
++                if os.name == "nt":
++                    from vllm.v1.engine.windows_startup import cleanup_failed_client
++                    cleanup_failed_client(self._finalizer, self.resources, primary=sys.exception())
++                else:
++                    self._finalizer()
+ 
+     def shutdown(self, timeout: float | None = None) -> None:
+         """Shutdown engine manager under timeout and clean up resources."""
+         if self._finalizer.detach() is not None:
++            if os.name == "nt":
++                from vllm.v1.engine.windows_lifecycle import close_client_resources
++                close_client_resources(self.resources, timeout=timeout)
++                return
+             timeout_str = "default" if timeout is None else f"{timeout}s"
+             logger.info("[shutdown] MPClient: start timeout=%s", timeout_str)
+             if self.resources.engine_manager is not None:
+@@ -1294,6 +1313,7 @@ class AsyncMPClient(MPClient):
+         return await self.call_utility_async("get_supported_tasks")
+ 
+     async def add_request_async(self, request: EngineCoreRequest) -> None:
++        frontend_routing_hint.before_ipc(request)
+         request.client_index = self.client_index
+         await self._send_input(EngineCoreRequestType.ADD, request)
+         self._ensure_output_queue_task()
+diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
+index 17e8af5caeeff4056f912440b622f8c3a6babf2e..fee68c7924bb7ed3e022cadc41c3e099fd54d8f1 100644
+--- a/vllm/v1/engine/input_processor.py
++++ b/vllm/v1/engine/input_processor.py
+@@ -494,6 +494,7 @@ class InputProcessor:
+                 sampling_params.update_from_tokenizer(self.tokenizer)
+             if sampling_params.trace_decode_token_ids:
+                 self._normalize_trace_replay_params(sampling_params, prompt_len)
++            self._validate_dflash2_context_budget(sampling_params, prompt_len)
+         else:
+             pooling_params = params.clone()
+ 
+@@ -554,6 +555,38 @@ class InputProcessor:
+             kv_hints=kv_hints,
+         )
+ 
++    def _validate_dflash2_context_budget(self, sampling_params, prompt_len: int) -> None:
++        """Reject unsupported requests before the fixed external draft can read RoPE OOB.
++
++        The new GPU runner does not implement the legacy runner's drafter-max
++        opt-out. Keep target max_model_len unchanged and preserve the external
++        draft's trained RoPE. Reserve its fixed bonus-plus-K query lookahead.
++        This is request admission, not a target-only speculation fallback.
++        """
++        spec = self.speculative_config
++        if spec is None or spec.method != "dflash":
++            return
++        if tuple(self.model_config.architectures or ()) != ("Qwen4ExpForConditionalGeneration",):
++            return
++        draft = spec.draft_model_config
++        if draft is None or tuple(draft.architectures or ()) != ("DFlash2DraftModel",):
++            return
++        rotary_limit = int(draft.hf_config.max_position_embeddings)
++        context_limit = min(int(draft.max_model_len), rotary_limit)
++        query_lookahead = int(spec.num_speculative_tokens) + 1
++        assert sampling_params.max_tokens is not None
++        required = prompt_len + sampling_params.max_tokens + query_lookahead
++        if required > context_limit:
++            raise VLLMValidationError(
++                f"Flash-Next DFlash2 request needs {required} positions "
++                f"(prompt={prompt_len}, max_tokens={sampling_params.max_tokens}, "
++                f"reserved draft query tokens={query_lookahead}), exceeding the "
++                f"external draft context limit {context_limit}. Reduce max_tokens "
++                f"or use a server without external DFlash2. The target's "
++                f"max_model_len={self.model_config.max_model_len} is unchanged.",
++                parameter="max_tokens", value=sampling_params.max_tokens,
++            )
++
+     def _validate_prompt_len(
+         self,
+         prompt_len: int,
+diff --git a/vllm/v1/engine/utils.py b/vllm/v1/engine/utils.py
+index 4f1be3bacd1c792dcb9c6fdd0c95fb0ae540b069..0c1646e56b4c108230248a3cab168778d8c0dafa 100644
+--- a/vllm/v1/engine/utils.py
++++ b/vllm/v1/engine/utils.py
+@@ -254,6 +254,10 @@ class CoreEngineProcManager:
+     ):
+         self._request_shutdown_timeout = vllm_config.shutdown_timeout
+         context = get_mp_context()
++        self._windows_shutdown_controls = (
++            [(context.Event(), context.Event()) for _ in range(local_engine_count)]
++            if os.name == "nt" else []
++        )
+         common_kwargs = {
+             "vllm_config": vllm_config,
+             "local_client": local_client,
+@@ -283,11 +287,20 @@ class CoreEngineProcManager:
+                     target=EngineCoreProc.run_engine_core,
+                     name=f"EngineCore_DP{global_index}" if is_dp else "EngineCore",
+                     kwargs=common_kwargs
+-                    | {"dp_rank": global_index, "local_dp_rank": local_index},
++                    | {"dp_rank": global_index, "local_dp_rank": local_index}
++                    | ({"_windows_shutdown_request": self._windows_shutdown_controls[index][0],
++                        "_windows_shutdown_complete": self._windows_shutdown_controls[index][1]}
++                       if self._windows_shutdown_controls else {}),
+                 )
+             )
+ 
+-        self._finalizer = weakref.finalize(self, shutdown, self.processes)
++        if self._windows_shutdown_controls:
++            from vllm.v1.engine.windows_lifecycle import shutdown_processes
++            self._finalizer = weakref.finalize(
++                self, shutdown_processes, self.processes, self._windows_shutdown_controls,
++                force_shutdown=shutdown)
++        else:
++            self._finalizer = weakref.finalize(self, shutdown, self.processes)
+         self.manager_stopped = threading.Event()
+         self.failed_proc_name: str | None = None
+ 
+@@ -345,7 +358,13 @@ class CoreEngineProcManager:
+                     "cleanup grace after immediate request abort",
+                     process_timeout,
+                 )
+-            shutdown(self.processes, timeout=process_timeout)
++            if self._windows_shutdown_controls:
++                from vllm.v1.engine.windows_lifecycle import shutdown_processes
++                self._windows_shutdown_report = shutdown_processes(
++                    self.processes, self._windows_shutdown_controls,
++                    timeout=process_timeout, force_shutdown=shutdown)
++            else:
++                shutdown(self.processes, timeout=process_timeout)
+ 
+     def monitor_engine_liveness(self) -> None:
+         """Monitor engine core process liveness."""
+@@ -1143,7 +1162,7 @@ def get_engine_zmq_bind_addresses(
+         client_local_only = False
+ 
+     def _addr() -> str:
+-        if client_local_only:
++        if client_local_only and os.name != "nt":
+             return get_open_zmq_ipc_path()
+         return get_tcp_uri(host, 0)
+ 
+@@ -1307,7 +1326,7 @@ def launch_core_engines(
+     handshake_local_only = offline_mode or local_engine_count == dp_size
+ 
+     # NOTE(yongji): handling scaling from intra-node to inter-node
+-    if parallel_config.enable_elastic_ep:
++    if parallel_config.enable_elastic_ep or os.name == "nt":
+         handshake_local_only = False
+ 
+     handshake_address = get_engine_client_zmq_addr(
+@@ -1318,7 +1337,12 @@ def launch_core_engines(
+ 
+     if local_engines_only and dp_rank > 0:
+         assert not handshake_local_only
+-        local_handshake_address = get_open_zmq_ipc_path()
++        if os.name == "nt":
++            local_handshake_address = get_engine_client_zmq_addr(
++                handshake_local_only, host, get_open_port()
++            )
++        else:
++            local_handshake_address = get_open_zmq_ipc_path()
+         client_handshake_address = local_handshake_address
+     else:
+         local_handshake_address = handshake_address
+@@ -1380,7 +1404,7 @@ def wait_for_engine_startup(
+     )
+ 
+     # 1. Engine processes
+-    if isinstance(launch.engine_manager, CoreEngineProcManager):
++    if isinstance(launch.engine_manager, CoreEngineProcManager) and os.name != "nt":
+         for sentinel in launch.engine_manager.sentinels():
+             poller.register(sentinel, zmq.POLLIN)
+     # 2. DP Coordinator process, if present
+@@ -1394,8 +1418,15 @@ def wait_for_engine_startup(
+         frontend_process_by_fd[fd] = proc
+         poller.register(fd, zmq.POLLIN)
+ 
++    windows_startup = None
++    if os.name == "nt":
++        from vllm.v1.engine.windows_startup import WindowsStartupWait
++        windows_startup = WindowsStartupWait(envs.VLLM_ENGINE_READY_TIMEOUT_S)
+     while any(conn_pending) or any(start_pending):
+-        events = poller.poll(STARTUP_POLL_PERIOD_MS)
++        events = (windows_startup.poll(
++            poller, STARTUP_POLL_PERIOD_MS, manager=launch.engine_manager,
++            coordinator=coord_process, watched=launch.watched_frontend_processes)
++            if windows_startup is not None else poller.poll(STARTUP_POLL_PERIOD_MS))
+         if not events:
+             if any(conn_pending):
+                 logger.debug(
+diff --git a/vllm/v1/engine/windows_lifecycle.py b/vllm/v1/engine/windows_lifecycle.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..a6845b704ddffeef2ae198974624d8403a1454e8
+--- /dev/null
++++ b/vllm/v1/engine/windows_lifecycle.py
+@@ -0,0 +1,114 @@
++"""Windows process control only; no Torch, model, sampler, or HTTP implementation."""
++
++import math
++import time
++
++DEFAULT_CLEANUP_GRACE_SECONDS = 30.0
++
++
++class WindowsShutdownError(RuntimeError):
++    def __init__(self, report):
++        self.report = report
++        super().__init__(
++            "Windows EngineCore cooperative cleanup failed: " + repr(report)
++        )
++
++
++def cleanup_grace(timeout):
++    # A zero request-drain timeout means abort requests in original _handle_shutdown.
++    # It must not also mean zero time for GPU/Graph/native-worker resource cleanup.
++    if timeout is None:
++        return DEFAULT_CLEANUP_GRACE_SECONDS
++    if (
++        isinstance(timeout, bool)
++        or not isinstance(timeout, (int, float))
++        or not math.isfinite(timeout)
++        or timeout < 0
++    ):
++        raise ValueError("Finite nonnegative cleanup timeout required")
++    if timeout == 0:
++        return DEFAULT_CLEANUP_GRACE_SECONDS
++    return float(timeout)
++
++
++def shutdown_processes(
++    processes, controls, *, timeout=None, force_shutdown, clock=time.monotonic
++):
++    """Request original child finally, join, and verify its cleanup acknowledgement.
++
++    ``controls`` contains one spawn-context (request, completed) Event pair per
++    process. Completion is published only after original EngineCore.shutdown.
++    TerminateProcess via the pre-existing fallback is used only after a timeout.
++    The helper never reports a forced exit as cooperative success.
++    """
++    if len(processes) != len(controls):
++        raise ValueError("One request/ack pair per EngineCore process required")
++    grace = cleanup_grace(timeout)
++    deadline = clock() + grace
++    for request, _ in controls:
++        request.set()
++    for process in processes:
++        if process.pid is not None:
++            process.join(max(0.0, deadline - clock()))
++    timed_out = [
++        process
++        for process in processes
++        if process.pid is not None and process.is_alive()
++    ]
++    report = {
++        "status": "cooperative_original_child_shutdown",
++        "cleanup_grace_seconds": grace,
++        "TerminateProcess_fallback_used": bool(timed_out),
++        "pending_request_shutdown_validated": False,
++        "processes": [],
++    }
++    if timed_out:
++        try:
++            force_shutdown(timed_out, timeout=0)
++        except BaseException as error:  # noqa: BLE001 - record failure; never relabel forced exit as success.
++            report["fallback_error"] = repr(error)
++        report["status"] = "failed_cooperative_shutdown_timeout"
++    for process, (_, completed) in zip(processes, controls, strict=True):
++        report["processes"].append(
++            {
++                "pid": process.pid,
++                "exitcode": process.exitcode,
++                "cleanup_acknowledged": completed.is_set(),
++                "alive_after_join_or_fallback": process.is_alive()
++                if process.pid is not None
++                else False,
++            }
++        )
++    if timed_out or any(
++        row["pid"] is None
++        or row["exitcode"] != 0
++        or row["cleanup_acknowledged"] is not True
++        or row["alive_after_join_or_fallback"]
++        for row in report["processes"]
++    ):
++        if not timed_out:
++            report["status"] = "failed_child_exit_or_cleanup_ack"
++        raise WindowsShutdownError(report)
++    return report
++
++
++def close_client_resources(resources, timeout=None):
++    """Keep original socket/task cleanup even when child cleanup failed."""
++    primary = None
++    try:
++        if resources.engine_manager is not None:
++            resources.engine_manager.shutdown(timeout=timeout)
++    except BaseException as error:  # noqa: BLE001 - preserve the original failure through resource cleanup.
++        primary = error
++    try:
++        # Manager.shutdown is idempotent via its detached original finalizer.
++        # BackgroundResources.__call__ then closes the original ZMQ/tasks.
++        resources()
++    except BaseException as error:
++        if primary is None:
++            raise
++        primary.add_note(
++            "Original client background-resource cleanup also failed: " + repr(error)
++        )
++    if primary is not None:
++        raise primary
+diff --git a/vllm/v1/engine/windows_startup.py b/vllm/v1/engine/windows_startup.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d332b1ad2bf8bcfb43887e1050bce917fe0b249f
+--- /dev/null
++++ b/vllm/v1/engine/windows_startup.py
+@@ -0,0 +1,60 @@
++"""Windows startup liveness/deadline and failure cleanup; no model/transport math."""
++
++import math
++import time
++
++
++class WindowsStartupWait:
++    """Windows HANDLEs cannot be polled as ZMQ file descriptors.
++
++    Recheck owned child exit codes before/after short original socket polls.
++    Keep the original configured ready timeout as a total monotonic budget.
++    """
++
++    def __init__(self, timeout_seconds, *, clock=time.monotonic):
++        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float)) or not math.isfinite(timeout_seconds) or timeout_seconds < 0:
++            raise ValueError("Finite nonnegative original startup timeout required")
++        self.timeout_seconds = timeout_seconds
++        self.clock = clock
++        self.deadline = clock() + timeout_seconds
++
++    def check_children(self, manager, coordinator=None, watched=()):
++        finished = {}
++        get_finished = getattr(manager, "finished_procs", None)
++        if get_finished is not None:
++            finished.update(get_finished())
++        if coordinator is not None and coordinator.exitcode is not None:
++            finished[coordinator.name] = coordinator.exitcode
++        frontend = {process.name: process.exitcode for process in watched if process.exitcode is not None}
++        if finished or frontend:
++            raise RuntimeError(
++                "Engine core initialization failed. See root cause above. "
++                f"Failed core proc(s): {finished}"
++                + (f", failed frontend proc(s): {frontend}" if frontend else "")
++            )
++
++    def poll(self, poller, timeout_ms, *, manager=None, coordinator=None, watched=()):
++        self.check_children(manager, coordinator, watched)
++        remaining = self.deadline - self.clock()
++        if remaining <= 0:
++            raise TimeoutError(f"Timed out waiting for engine core processes to start. Waited {self.timeout_seconds}s (configured by VLLM_ENGINE_READY_TIMEOUT_S).")
++        events = poller.poll(min(timeout_ms, 1000, max(1, math.ceil(remaining * 1000))))
++        self.check_children(manager, coordinator, watched)
++        if not events and self.clock() >= self.deadline:
++            raise TimeoutError(f"Timed out waiting for engine core processes to start. Waited {self.timeout_seconds}s (configured by VLLM_ENGINE_READY_TIMEOUT_S).")
++        return events
++
++
++def cleanup_failed_client(finalizer, resources, *, primary, close_resources=None):
++    """Close owned sockets after failed child startup without masking its error."""
++    if finalizer.detach() is None:
++        return
++    if close_resources is None:
++        from vllm.v1.engine.windows_lifecycle import close_client_resources
++        close_resources = close_client_resources
++    try:
++        close_resources(resources)
++    except BaseException as error:
++        if primary is None:
++            raise
++        primary.add_note("Original Windows API startup cleanup also failed: " + repr(error))
+diff --git a/vllm/v1/executor/multiproc_executor.py b/vllm/v1/executor/multiproc_executor.py
+index 749f46b428723f91a5566e2a1bbb2efbf99fbe63..626b528ea88481aee31da4f4abeac1511d7bd095 100644
+--- a/vllm/v1/executor/multiproc_executor.py
++++ b/vllm/v1/executor/multiproc_executor.py
+@@ -5,6 +5,7 @@ import os
+ import pickle
+ import queue
+ import signal
++import sys
+ import threading
+ import time
+ import traceback
+@@ -16,7 +17,7 @@ from contextlib import suppress
+ from dataclasses import dataclass
+ from enum import Enum, auto
+ from functools import partial
+-from multiprocessing.connection import Connection
++from multiprocessing.connection import Connection, _ConnectionBase
+ from multiprocessing.process import BaseProcess
+ from multiprocessing.synchronize import Lock as LockType
+ from threading import Thread
+@@ -257,12 +258,20 @@ class MultiprocExecutor(Executor):
+         finally:
+             if not success:
+                 # Clean up the worker procs if there was a failure.
+-                # Close death_writers first to signal workers to exit
+-                for uw in unready_workers:
+-                    if uw.death_writer is not None:
+-                        uw.death_writer.close()
+-                        uw.death_writer = None
+-                self._ensure_worker_termination([uw.proc for uw in unready_workers])
++                if os.name == "nt":
++                    from vllm.v1.executor.windows_mp_lifecycle import cleanup_failed_startup
++                    from vllm.v1.utils import shutdown as force_shutdown
++                    cleanup_error = cleanup_failed_startup(
++                        unready_workers, force_shutdown=force_shutdown, primary=sys.exception())
++                    if cleanup_error is not None:
++                        self._windows_mp_shutdown_error = cleanup_error
++                else:
++                    # Close death_writers first to signal workers to exit
++                    for uw in unready_workers:
++                        if uw.death_writer is not None:
++                            uw.death_writer.close()
++                            uw.death_writer = None
++                    self._ensure_worker_termination([uw.proc for uw in unready_workers])
+ 
+         self.output_rank = self._get_output_rank()
+ 
+@@ -508,6 +517,8 @@ class MultiprocExecutor(Executor):
+ 
+     def shutdown(self):
+         """Properly shut down the executor and its workers."""
++        if os.name == "nt" and getattr(self, "_windows_mp_shutdown_error", None) is not None:
++            raise self._windows_mp_shutdown_error
+         if not getattr(self, "shutting_down", False):
+             worker_count = len(getattr(self, "workers", None) or [])
+             logger.debug(
+@@ -518,12 +529,23 @@ class MultiprocExecutor(Executor):
+ 
+             # Make sure all the worker processes are terminated first.
+             if workers := getattr(self, "workers", None):
+-                for w in workers:
+-                    # Close death_writer to signal child processes to exit
+-                    if w.death_writer is not None:
+-                        w.death_writer.close()
+-                        w.death_writer = None
+-                self._ensure_worker_termination([w.proc for w in workers])
++                if os.name == "nt":
++                    from vllm.v1.executor.windows_mp_lifecycle import shutdown_workers
++                    from vllm.v1.utils import shutdown as force_shutdown
++                    try:
++                        self._windows_worker_shutdown_report = shutdown_workers(
++                            workers, force_shutdown=force_shutdown,
++                            pending_futures=getattr(self, "futures_queue", ()))
++                    except BaseException as error:
++                        self._windows_mp_shutdown_error = error
++                        raise
++                else:
++                    for w in workers:
++                        # Close death_writer to signal child processes to exit
++                        if w.death_writer is not None:
++                            w.death_writer.close()
++                            w.death_writer = None
++                    self._ensure_worker_termination([w.proc for w in workers])
+ 
+                 for w in workers:
+                     # Shutdown response queues
+@@ -574,6 +596,8 @@ class UnreadyWorkerProcHandle:
+     rank: int
+     ready_pipe: Connection
+     death_writer: Connection | None = None
++    windows_shutdown_request: Any = None
++    windows_shutdown_complete: Any = None
+ 
+ 
+ @dataclass
+@@ -587,6 +611,8 @@ class WorkerProcHandle:
+     # `peer_worker_response_mqs[i]`
+     peer_worker_response_mqs: list[MessageQueue | None]
+     death_writer: Connection | None = None
++    windows_shutdown_request: Any = None
++    windows_shutdown_complete: Any = None
+ 
+     @classmethod
+     def from_unready_handle(
+@@ -601,6 +627,8 @@ class WorkerProcHandle:
+             worker_response_mq=worker_response_mq,
+             peer_worker_response_mqs=peer_worker_response_mqs,
+             death_writer=unready_handle.death_writer,
++            windows_shutdown_request=unready_handle.windows_shutdown_request,
++            windows_shutdown_complete=unready_handle.windows_shutdown_complete,
+         )
+ 
+ 
+@@ -720,6 +748,7 @@ class WorkerProc:
+         inherited_fds: list[int] | None = None,
+     ) -> UnreadyWorkerProcHandle:
+         context = get_mp_context()
++        windows_controls = (context.Event(), context.Event()) if os.name == "nt" else None
+         # Ready pipe to communicate readiness from child to parent
+         ready_reader, ready_writer = context.Pipe(duplex=False)
+         # Death pipe to let child detect parent process exit
+@@ -740,6 +769,9 @@ class WorkerProc:
+             # Have the worker close parent end of this worker's pipes too
+             "inherited_fds": inherited_fds if inherited_fds is not None else [],
+         }
++        if windows_controls is not None:
++            process_kwargs.update(_windows_shutdown_request=windows_controls[0],
++                                  _windows_shutdown_complete=windows_controls[1])
+         # Run EngineCore busy loop in background process.
+         proc = context.Process(
+             target=WorkerProc.worker_main,
+@@ -759,7 +791,9 @@ class WorkerProc:
+         death_reader.close()
+         # Keep death_writer open in parent - when parent exits,
+         # death_reader in child will get EOFError
+-        return UnreadyWorkerProcHandle(proc, rank, ready_reader, death_writer)
++        return UnreadyWorkerProcHandle(proc, rank, ready_reader, death_writer,
++            windows_shutdown_request=windows_controls[0] if windows_controls else None,
++            windows_shutdown_complete=windows_controls[1] if windows_controls else None)
+ 
+     @staticmethod
+     def wait_for_response_handle_ready(
+@@ -798,7 +832,7 @@ class WorkerProc:
+         while pipes:
+             ready = multiprocessing.connection.wait(pipes.keys())
+             for pipe in ready:
+-                assert isinstance(pipe, Connection)
++                assert isinstance(pipe, _ConnectionBase)
+                 try:
+                     # Wait until the WorkerProc is ready.
+                     unready_proc_handle = pipes.pop(pipe)
+@@ -821,6 +855,9 @@ class WorkerProc:
+         return cast(list[WorkerProcHandle], ready_proc_handles)
+ 
+     def shutdown(self):
++        if os.name == "nt":
++            from vllm.v1.executor.windows_mp_lifecycle import stop_async_output
++            self._windows_async_output_shutdown = stop_async_output(self)
+         if self.rpc_broadcast_mq is not None:
+             self.rpc_broadcast_mq.shutdown()
+         if self.worker_response_mq is not None:
+@@ -860,6 +897,8 @@ class WorkerProc:
+     def worker_main(*args, **kwargs):
+         """Worker initialization and execution loops.
+         This runs a background process"""
++        windows_shutdown_request = kwargs.pop("_windows_shutdown_request", None)
++        windows_shutdown_complete = kwargs.pop("_windows_shutdown_complete", None)
+         if logging_config := getattr(kwargs["vllm_config"], "logging_config", None):
+             configure_logging(logging_config)
+ 
+@@ -894,6 +933,22 @@ class WorkerProc:
+         # Set net device env vars for the worker if VLLM_GPU_NIC_PCIE_MAPPING is set
+         set_worker_net_device(kwargs.get("local_rank", 0), kwargs["vllm_config"])
+ 
++        # VLLM_WINDOWS_MULTIPROCESS_CACHE_ISOLATION SystemPanic/vllm-windows/issues/85
++        # Triton cache artifacts are briefly locked while being published on
++        # Windows. A shared cache can therefore fail when multiple ranks compile
++        # and immediately read the same .cubin or IR file concurrently.
++        if os.name == "nt":
++            worker_rank = kwargs.get("rank", kwargs.get("local_rank", 0))
++            cache_suffix = f"rank-{worker_rank}"
++            os.environ["VLLM_WINDOWS_CACHE_RANK"] = cache_suffix
++
++            for cache_env in ("TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
++                base_cache = os.environ.get(cache_env)
++                if base_cache:
++                    rank_cache = os.path.join(base_cache, cache_suffix)
++                    os.makedirs(rank_cache, exist_ok=True)
++                    os.environ[cache_env] = rank_cache
++
+         worker = None
+         ready_writer = kwargs.pop("ready_pipe")
+         death_pipe = kwargs.pop("death_pipe", None)
+@@ -983,6 +1038,9 @@ class WorkerProc:
+             # Clean up once worker exits busy loop
+             if worker is not None:
+                 worker.shutdown()
++                if (windows_shutdown_complete is not None
++                        and windows_shutdown_request.is_set()):
++                    windows_shutdown_complete.set()
+ 
+     class ResponseStatus(Enum):
+         SUCCESS = auto()
+@@ -1032,6 +1090,11 @@ class WorkerProc:
+ 
+         while True:
+             output = self.async_output_queue.get()
++            if os.name == "nt":
++                from vllm.v1.executor.windows_mp_lifecycle import WINDOWS_ASYNC_STOP
++                if output is WINDOWS_ASYNC_STOP:
++                    self._windows_async_output_drained = True
++                    return
+             self.enqueue_output(output)
+ 
+     def worker_busy_loop(self):
+@@ -1057,6 +1120,9 @@ class WorkerProc:
+             if output_rank is None or self.rank == output_rank:
+                 self.handle_output(output)
+         except Exception as e:
++            if os.name == "nt":
++                from vllm.v1.worker.windows_memory import snapshot
++                snapshot(self.worker, "original_RPC_failed:" + (method if isinstance(method, str) else "callable"), error=e)
+             # Notes have been introduced in python 3.11
+             if hasattr(e, "add_note"):
+                 e.add_note(traceback.format_exc())
+diff --git a/vllm/v1/executor/windows_mp_lifecycle.py b/vllm/v1/executor/windows_mp_lifecycle.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b885b0aae24c587495d749ef547aa1f1ff769173
+--- /dev/null
++++ b/vllm/v1/executor/windows_mp_lifecycle.py
+@@ -0,0 +1,85 @@
++"""Windows worker ownership only; retain original death-pipe/MQ/RPC transport."""
++
++import threading
++
++WINDOWS_ASYNC_STOP = object()
++FAILED_WORKER_OWNERS = []
++
++
++def shutdown_workers(handles, *, force_shutdown, shutdown_api=None, timeout=None, pending_futures=()):
++    """Keep original EOF request, then require successful worker cleanup and join.
++
++    Event request is set before original death_writer closure. The original
++    DeathPipeMonitor still wakes the original MQ reader; no new queue consumer,
++    CUDA IPC, tensor copy, or model execution is introduced here.
++    """
++    handles = tuple(handles)
++    try:
++        if any(not future.done() for future in pending_futures):
++            raise RuntimeError("Windows MP idle shutdown cannot drop pending RPC futures")
++        controls = []
++        for handle in handles:
++            request = getattr(handle, "windows_shutdown_request", None)
++            completed = getattr(handle, "windows_shutdown_complete", None)
++            if request is None or completed is None:
++                raise RuntimeError("Require owned Windows request/completion events for every MP worker")
++            controls.append((request, completed))
++        # Preserve ordering: child may react to EOF immediately.
++        for request, _ in controls:
++            request.set()
++        for handle in handles:
++            if handle.death_writer is not None:
++                handle.death_writer.close()
++                handle.death_writer = None
++        if shutdown_api is None:
++            from vllm.v1.engine.windows_lifecycle import shutdown_processes
++            shutdown_api = shutdown_processes
++        report = shutdown_api([handle.proc for handle in handles], controls,
++                              timeout=timeout, force_shutdown=force_shutdown)
++        return dict(report, request_transport="Original death-pipe EOF / original MQ.shutdown wakeup",
++                    worker_cleanup_ack_after_original_shutdown=True,
++                    CUDA_IPC_or_tensor_transport_changed=False,
++                    scope="Owned local MP workers; idle shutdown only, pending request abort not validated")
++    except BaseException:
++        # Never close response queues or release owners after unproven shutdown.
++        FAILED_WORKER_OWNERS.append((handles, tuple(pending_futures)))
++        raise
++
++
++def cleanup_failed_startup(handles, *, force_shutdown, primary, shutdown_api=None):
++    """Retain the original startup error while attaching real cleanup failures."""
++    try:
++        shutdown_workers(handles, force_shutdown=force_shutdown, shutdown_api=shutdown_api)
++    except BaseException as error:
++        if primary is None:
++            raise
++        primary.add_note("Windows MP startup cleanup also failed: " + repr(error))
++        return error
++    return None
++
++
++def stop_async_output(worker, *, timeout=30.0):
++    """Drain original FIFO output work and drop its last GPU-owner frame.
++
++    The original async thread recognizes the singleton after preceding FIFO
++    work. It marks completion only on that path, and the owner joins it before
++    original worker/Graph/PLE teardown. This never calls get_output a second time.
++    """
++    thread = getattr(worker, "async_output_copy_thread", None)
++    if thread is None:
++        return dict(async_output_thread_present=False, joined=True)
++    try:
++        if thread is threading.current_thread():
++            raise RuntimeError("Async output thread cannot join itself")
++        if getattr(worker, "_windows_async_output_drained", False) and not thread.is_alive():
++            return dict(async_output_thread_present=True, joined=True, FIFO_stop_observed=True)
++        if not thread.is_alive():
++            raise RuntimeError("Async output thread exited without the FIFO completion marker")
++        worker.async_output_queue.put(WINDOWS_ASYNC_STOP)
++        thread.join(timeout)
++        if thread.is_alive() or getattr(worker, "_windows_async_output_drained", False) is not True:
++            raise RuntimeError("Original async output FIFO has not drained and joined")
++        return dict(async_output_thread_present=True, joined=True, FIFO_stop_observed=True)
++    except BaseException:
++        FAILED_WORKER_OWNERS.append((worker, thread, getattr(worker, "async_output_queue", None)))
++        raise
+diff --git a/vllm/v1/kv_offload/cpu/shared_offload_region.py b/vllm/v1/kv_offload/cpu/shared_offload_region.py
+index 7e0e97aa1219accba604dea6213b066e123f47bf..2a999dd224366e124f8b42bd9afcf05887c041f6 100644
+--- a/vllm/v1/kv_offload/cpu/shared_offload_region.py
++++ b/vllm/v1/kv_offload/cpu/shared_offload_region.py
+@@ -18,6 +18,13 @@ from vllm.v1.kv_offload.cpu.host_register import host_unregister
+ 
+ logger = init_logger(__name__)
+ 
++IS_WINDOWS = os.name == "nt"
++if IS_WINDOWS:
++    import _winapi
++
++# Win32 error raised when a pagefile-backed section exceeds the commit limit.
++_ERROR_COMMITMENT_LIMIT = 1455
++
+ # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
+ _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
+ 
+@@ -39,6 +46,47 @@ def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> N
+         time.sleep(0.005)
+ 
+ 
++def _win_open_section(name: str, size: int) -> tuple[mmap.mmap, bool]:
++    """Create or open the named, pagefile-backed section ``name`` and map it.
++
++    Windows equivalent of the /dev/shm file: CreateFileMapping on
++    INVALID_HANDLE_VALUE gives RAM-backed shared memory that any process in
++    the session can open by name.  ERROR_ALREADY_EXISTS plays the role of
++    O_EXCL for choosing a single creator.  The kernel frees the section when
++    the last handle or view is closed, however the processes exit, so there
++    is nothing to unlink.
++
++    Returns (mapping, created).
++    """
++    try:
++        handle = _winapi.CreateFileMapping(
++            _winapi.INVALID_HANDLE_VALUE,
++            _winapi.NULL,
++            _winapi.PAGE_READWRITE,
++            (size >> 32) & 0xFFFFFFFF,
++            size & 0xFFFFFFFF,
++            name,
++        )
++    except OSError as e:
++        if getattr(e, "winerror", None) == _ERROR_COMMITMENT_LIMIT:
++            raise RuntimeError(
++                f"Cannot reserve {size / 1e9:.2f} GB for the CPU KV offload "
++                "shared region: the Windows commit limit (RAM + page file) "
++                "is too low. Reduce the CPU offloading size or enlarge the "
++                "page file."
++            ) from e
++        raise
++    try:
++        created = _winapi.GetLastError() != _winapi.ERROR_ALREADY_EXISTS
++        # mmap opens the same named section (keeping its own handle) and
++        # maps a view of `size` bytes; this fails if an existing section is
++        # smaller than expected.
++        mapping = mmap.mmap(-1, size, tagname=name, access=mmap.ACCESS_WRITE)
++    finally:
++        _winapi.CloseHandle(handle)
++    return mapping, created
++
++
+ def _madvise_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
+     mmap_obj.madvise(_MADV_POPULATE_WRITE, offset, length)
+ 
+@@ -55,6 +103,10 @@ def _get_populate_write_fn(
+     mmap_obj: mmap.mmap,
+ ) -> Callable[[mmap.mmap, int, int], None]:
+     """Select the pre-faulting method once for this mmap."""
++    if not hasattr(mmap_obj, "madvise"):
++        # Windows mmap has no madvise; touching each page is the only option.
++        logger.debug("mmap.madvise unavailable; pre-faulting with per-page writes.")
++        return _fallback_populate_write
+     try:
+         _madvise_populate_write(mmap_obj, 0, mmap.PAGESIZE)
+     except OSError as e:
+@@ -82,6 +134,12 @@ class SharedOffloadRegion:
+ 
+     Creator-only population pre-faults the entire region before the barrier
+     and requires that barrier to keep joiners from using unpopulated pages.
++
++    On Windows there is no /dev/shm: the region is a pagefile-backed named
++    section (vllm_offload_{engine_id}) instead of a file, chosen and mapped
++    by _win_open_section.  Section names cannot be unlinked; the kernel
++    frees the section once every worker has closed it, so the unlink steps
++    below are no-ops there.
+     """
+ 
+     BLOCK_SIZE_ALIGNMENT: int = mmap.PAGESIZE
+@@ -107,7 +165,13 @@ class SharedOffloadRegion:
+         self._row_stride = kv_bytes_per_chunk
+         self.total_size_bytes = self.num_chunks * self._row_stride
+ 
+-        self.mmap_path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
++        if IS_WINDOWS:
++            # Name of the pagefile-backed section; there is no path to unlink.
++            self.mmap_path = f"vllm_offload_{engine_id}"
++        else:
++            self.mmap_path = f"/dev/shm/vllm_offload_{engine_id}.mmap"
++        self.fd: int | None = None
++        self.mmap_obj: mmap.mmap | None = None
+         self._creator = False  # set True only if this worker creates the file
+         self.rank = rank
+         if rank is not None:
+@@ -116,54 +180,22 @@ class SharedOffloadRegion:
+             # exclusive upper bound for this worker's area within each row
+             self._worker_area_end = (rank + 1) * cpu_page_size
+         try:
+-            try:
+-                self.fd: int | None = os.open(
+-                    self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+-                )
+-            except FileExistsError:
+-                # Joiner path — another worker won O_EXCL. Reopen and wait
+-                # for the file to reach expected size.
+-                self.fd = os.open(self.mmap_path, os.O_RDWR)
+-                _wait_for_file_size(self.fd, self.total_size_bytes)
+-                logger.info("Opened existing mmap file %s", self.mmap_path)
++            if IS_WINDOWS:
++                self._open_windows_section(creator_memory_check)
+             else:
+-                # Creator path. We won O_EXCL, so we own the file: any
+-                # failure here must clean up so concurrent joiners don't
+-                # land on a 0-byte stub and spin in _wait_for_file_size
+-                # for the full 30 s timeout.
+-                self._creator = True
+-                if creator_memory_check is not None:
+-                    creator_memory_check(self.total_size_bytes)
+-                check_shm_free_space(
+-                    self.total_size_bytes,
+-                    allocation_name="CPU KV offload shared region in /dev/shm",
+-                )
+-                os.ftruncate(self.fd, self.total_size_bytes)
+-                logger.info(
+-                    "Created mmap file %s (%.2f GB)",
+-                    self.mmap_path,
+-                    self.total_size_bytes / 1e9,
+-                )
+-
+-            self.mmap_obj: mmap.mmap | None = mmap.mmap(
+-                self.fd,
+-                self.total_size_bytes,
+-                flags=mmap.MAP_SHARED,
+-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
+-            )
++                self._open_posix_file(creator_memory_check)
+ 
+             if populate_only_on_creator and self._creator:
+                 populate_write_fn = _get_populate_write_fn(self.mmap_obj)
+                 populate_write_fn(self.mmap_obj, 0, self.total_size_bytes)
+         except Exception:
+             if self._creator:
+-                with contextlib.suppress(FileNotFoundError):
+-                    os.unlink(self.mmap_path)
++                self._remove_name()
+                 self._creator = False
+-            if hasattr(self, "mmap_obj") and self.mmap_obj is not None:
++            if self.mmap_obj is not None:
+                 self.mmap_obj.close()
+                 self.mmap_obj = None
+-            if hasattr(self, "fd") and self.fd is not None:
++            if self.fd is not None:
+                 os.close(self.fd)
+                 self.fd = None
+             # Peers block inside the barrier until the collective times out if
+@@ -188,18 +220,17 @@ class SharedOffloadRegion:
+                 barrier()
+             except Exception:
+                 if self._creator:
+-                    with contextlib.suppress(FileNotFoundError):
+-                        os.unlink(self.mmap_path)
++                    self._remove_name()
+                     self._creator = False
+                 self.mmap_obj.close()
+-                os.close(self.fd)
+                 self.mmap_obj = None
+-                self.fd = None
++                if self.fd is not None:
++                    os.close(self.fd)
++                    self.fd = None
+                 raise
+             if self._creator:
+-                os.unlink(self.mmap_path)
++                self._remove_name()
+                 self._creator = False
+-                logger.info("Unlinked mmap file %s", self.mmap_path)
+ 
+         self._base = torch.frombuffer(memoryview(self.mmap_obj), dtype=torch.int8)
+         self._views: list[torch.Tensor] = []
+@@ -236,6 +267,80 @@ class SharedOffloadRegion:
+                 "MADV_POPULATE_WRITE entire region: %.3f s", time.perf_counter() - _t0
+             )
+ 
++    def _open_posix_file(
++        self, creator_memory_check: Callable[[int], None] | None
++    ) -> None:
++        """Create or join /dev/shm/vllm_offload_*.mmap and mmap it."""
++        try:
++            self.fd = os.open(
++                self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
++            )
++        except FileExistsError:
++            # Joiner path — another worker won O_EXCL. Reopen and wait
++            # for the file to reach expected size.
++            self.fd = os.open(self.mmap_path, os.O_RDWR)
++            _wait_for_file_size(self.fd, self.total_size_bytes)
++            logger.info("Opened existing mmap file %s", self.mmap_path)
++        else:
++            # Creator path. We won O_EXCL, so we own the file: any
++            # failure here must clean up so concurrent joiners don't
++            # land on a 0-byte stub and spin in _wait_for_file_size
++            # for the full 30 s timeout.
++            self._creator = True
++            if creator_memory_check is not None:
++                creator_memory_check(self.total_size_bytes)
++            check_shm_free_space(
++                self.total_size_bytes,
++                allocation_name="CPU KV offload shared region in /dev/shm",
++            )
++            os.ftruncate(self.fd, self.total_size_bytes)
++            logger.info(
++                "Created mmap file %s (%.2f GB)",
++                self.mmap_path,
++                self.total_size_bytes / 1e9,
++            )
++
++        self.mmap_obj = mmap.mmap(
++            self.fd,
++            self.total_size_bytes,
++            flags=mmap.MAP_SHARED,
++            prot=mmap.PROT_READ | mmap.PROT_WRITE,
++        )
++
++    def _open_windows_section(
++        self, creator_memory_check: Callable[[int], None] | None
++    ) -> None:
++        """Create or join the pagefile-backed section and map it."""
++        self.mmap_obj, self._creator = _win_open_section(
++            self.mmap_path, self.total_size_bytes
++        )
++        if self._creator:
++            # /dev/shm and cgroup limits do not exist on Windows, so only the
++            # caller's memory check applies.  On failure, __init__'s handler
++            # closes the mapping, which frees the section unless a joiner
++            # already holds it; startup still fails because this worker raises.
++            if creator_memory_check is not None:
++                creator_memory_check(self.total_size_bytes)
++            logger.info(
++                "Created shared memory section %s (%.2f GB)",
++                self.mmap_path,
++                self.total_size_bytes / 1e9,
++            )
++        else:
++            logger.info("Opened existing shared memory section %s", self.mmap_path)
++
++    def _remove_name(self) -> None:
++        """Drop the region's name so the memory is freed with the last mapping.
++
++        No-op on Windows: a section has no name to unlink and the kernel
++        frees it when its last handle closes.
++        """
++        if IS_WINDOWS:
++            return
++        with contextlib.suppress(FileNotFoundError):
++            os.unlink(self.mmap_path)
++            logger.info("Unlinked mmap file %s", self.mmap_path)
++
+     @property
+     def base_tensor(self) -> torch.Tensor:
+         if self._base is None:
+@@ -370,10 +475,9 @@ class SharedOffloadRegion:
+             self.fd = None
+         if self._creator and getattr(self, "mmap_path", None):
+             try:
+-                os.unlink(self.mmap_path)
+-                logger.info("Removed mmap file %s", self.mmap_path)
++                self._remove_name()
+             except Exception:
+                 logger.warning(
+                     "Failed to unlink path %s", self.mmap_path, exc_info=True
+                 )
+-            self._creator = False
++            self._creator = False
+\ No newline at end of file
+diff --git a/vllm/v1/utils.py b/vllm/v1/utils.py
+index b8d98ff1cf74e378b22fdf6efbcd1bfd3b17fe63..440c6b2a642ee1927b345a5729b4e15a105f3fa9 100644
+--- a/vllm/v1/utils.py
++++ b/vllm/v1/utils.py
+@@ -23,7 +23,16 @@ from typing import (
+ )
+ 
+ import torch
+-import uvloop
++import os
++if os.name == "nt":
++    import winloop as uvloop_impl
++    # Windows does not support fork
++    os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
++
++    # Disable libuv on Windows by default
++    os.environ["USE_LIBUV"] = os.environ.get("USE_LIBUV", "0")
++else:
++    import uvloop as uvloop_impl
+ from torch.autograd.profiler import record_function
+ 
+ import vllm.envs as envs
+@@ -298,7 +307,6 @@ class RustFrontendProcessManager:
+         stats_update_address: str | None = None,
+         grpc_sock: Any | None = None,
+     ):
+-        import os
+         import subprocess
+ 
+         listen_fd = sock.fileno()
+@@ -524,7 +532,7 @@ def run_api_server_worker_proc(
+     set_process_title("APIServer", str(server_index))
+     decorate_logs()
+ 
+-    uvloop.run(
++    uvloop_impl.run(
+         run_server_worker(listen_address, sock, args, client_config, **uvicorn_kwargs)
+     )
+ 
+diff --git a/vllm/v1/worker/gpu/async_utils.py b/vllm/v1/worker/gpu/async_utils.py
+index 0d6481585e21b11d4cb6ad61a105de0648f94e7f..0f151c1c70f782c3a221c5830acabcbe3ed6178c 100644
+--- a/vllm/v1/worker/gpu/async_utils.py
++++ b/vllm/v1/worker/gpu/async_utils.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import contextlib
++import os
+ from collections.abc import Iterator
+ from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING
+@@ -172,6 +173,10 @@ class AsyncOutput(AsyncModelRunnerOutput):
+ 
+     def get_output(self) -> ModelRunnerOutput:
+         self.copy_event.synchronize()
++        if os.name == "nt":
++            from vllm._rtx_spark.runtime.ple import raise_if_async_failed
++
++            raise_if_async_failed()
+ 
+         # NOTE(woosuk): The following code is to ensure compatibility with
+         # the existing model runner.
+@@ -257,6 +262,10 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
+         else:
+             pooler_output = self.pooler_output_cpu
+         self.copy_event.synchronize()
++        if os.name == "nt":
++            from vllm._rtx_spark.runtime.ple import raise_if_async_failed
++
++            raise_if_async_failed()
+         self.model_runner_output.pooler_output = pooler_output
+         return self.model_runner_output
+ 
+diff --git a/vllm/v1/worker/gpu/windows_lifecycle.py b/vllm/v1/worker/gpu/windows_lifecycle.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..59251d7ecce98a940d2398ae7c570e92ecb4cb82
+--- /dev/null
++++ b/vllm/v1/worker/gpu/windows_lifecycle.py
+@@ -0,0 +1,113 @@
++"""Release original Windows recipe consumers before original runner cache deletion.
++
++No replacement Graph executor, allocator pool, model math, or PLE implementation.
++Imports of real runtime classes happen only inside the shutdown call.
++"""
++
++import sys
++
++
++FAILED_RUNNERS = []
++
++
++def shutdown_consumers(
++    runner,
++    torch,
++    *,
++    manager_type=None,
++    standard_type=None,
++    breakable_type=None,
++    boundary=None,
++):
++    completed = getattr(runner, "_windows_recipe_consumers_shutdown", None)
++    if completed is not None:
++        return completed
++    if manager_type is None:
++        from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
++
++        manager_type = CudaGraphManager
++    if standard_type is None:
++        from vllm.compilation.cuda_graph import CUDAGraphWrapper
++
++        standard_type = CUDAGraphWrapper
++    if breakable_type is None:
++        from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
++
++        breakable_type = BreakableCUDAGraphWrapper
++    if boundary is None:
++        from vllm._rtx_spark.runtime import ple as recipe_original_ple_windows
++
++        boundary = recipe_original_ple_windows
++    owners = [runner]
++    try:
++        managers = {
++            id(value): value
++            for owner in (runner, getattr(runner, "speculator", None))
++            if owner is not None
++            for value in vars(owner).values()
++            if isinstance(value, manager_type)
++        }
++        standard = list(standard_type._all_instances)
++        breakable = list(breakable_type._all_instances)
++        wrappers = standard + breakable
++        owners.extend((managers, wrappers))
++        graphs = {
++            id(graph): graph
++            for manager in managers.values()
++            for graph in manager.graphs.values()
++        }
++        owners.append(graphs)
++        for wrapper in standard:
++            for entry in wrapper.concrete_cudagraph_entries.values():
++                graph = getattr(entry, "cudagraph", None)
++                if graph is not None:
++                    graphs[id(graph)] = graph
++        for wrapper in breakable:
++            for entry in wrapper.entries.values():
++                capture = entry.capture
++                if capture is None:
++                    continue
++                if capture._capturing or capture._current_graph is not None:
++                    raise RuntimeError("Cannot release an active breakable capture")
++                # Original _end_segment appends CUDAGraph.replay; eager breaks
++                # are ordinary callables. Retain and reset only actual Graphs.
++                for segment in capture.segments:
++                    graph = getattr(segment, "__self__", None)
++                    if isinstance(graph, torch.cuda.CUDAGraph):
++                        if getattr(segment, "__name__", None) != "replay":
++                            raise RuntimeError("Unexpected bound CUDAGraph segment")
++                        graphs[id(graph)] = graph
++        torch.cuda.synchronize()
++        for graph in graphs.values():
++            graph.reset()
++        for manager in managers.values():
++            manager.release_graphs()
++        for wrapper in wrappers:
++            wrapper.clear_graphs()
++        torch.cuda.synchronize()
++        native_cute = {"original_CUDA_libraries_closed": 0, "runtime_not_loaded": True}
++        native_cute_runtime = sys.modules.get("original_cute_coff_runtime")
++        if native_cute_runtime is not None:
++            native_cute = native_cute_runtime.close_after_graphs_drained(
++                graphs_reset=True, streams_drained=True
++            )
++        ple = boundary.shutdown_after_graphs_drained(
++            graphs_reset=True, streams_drained=True
++        )
++        completed = {
++            "graphs_reset": len(graphs),
++            "original_managers_released": len(managers),
++            "original_wrapper_registries_cleared": len(wrappers),
++            "all_streams_drained": True,
++            "PLE": ple,
++            "native_CuTe_AOT": native_cute,
++            "before_original_KV_or_model_deletion": True,
++            "scope": "original consumer cleanup only; pending-request shutdown not validated",
++        }
++        runner._windows_recipe_consumers_shutdown = completed
++        return completed
++    except BaseException:
++        # Keep actual Graphs, caches, native PLE owners and runner alive on error.
++        # No field clear, false acknowledgement, or retry success is fabricated.
++        FAILED_RUNNERS.append(tuple(owners))
++        raise
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index e19c1b84f457cb4a621945ab8040c5310eb42185..cdba1022bfbff5e7a31f33d6c4a18a39ca22f721 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -4,6 +4,7 @@
+ import functools
+ import gc
+ import itertools
++import os
+ import threading
+ import time
+ from collections import defaultdict
+@@ -322,6 +323,10 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
+         """
+         max_gen_len = self.sampled_token_ids_cpu.shape[-1]
+         self.async_copy_ready_event.synchronize()
++        if os.name == "nt":
++            from vllm._rtx_spark.runtime.ple import raise_if_async_failed
++
++            raise_if_async_failed()
+ 
+         # Release the device tensors once the copy has completed.
+         del self._logprobs_tensors
+@@ -442,6 +447,10 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
+         This function blocks until the copy is finished.
+         """
+         self.async_copy_ready_event.synchronize()
++        if os.name == "nt":
++            from vllm._rtx_spark.runtime.ple import raise_if_async_failed
++
++            raise_if_async_failed()
+ 
+         # Release the device tensors once the copy has completed.
+         del self._raw_pooler_output
+@@ -3534,6 +3543,10 @@ class GPUModelRunner(
+                             logprobs_tensors=logprobs_tensors,
+                         )
+                     )
++            if os.name == "nt":
++                from vllm._rtx_spark.runtime.ple import raise_if_async_failed
++
++                raise_if_async_failed()
+         else:
+             valid_sampled_token_ids = []
+             invalid_req_indices = discard_sampled_tokens_req_indices.tolist()
+diff --git a/vllm/v1/worker/utils.py b/vllm/v1/worker/utils.py
+index d10cdcec64537445ab131e8f0ca7c67c175f1bfb..fa66b549506c84438067f81538b4254e8e55bce7 100644
+--- a/vllm/v1/worker/utils.py
++++ b/vllm/v1/worker/utils.py
+@@ -915,21 +915,33 @@ def copy_kv_cache_blocks_inplace(
+         return
+ 
+     indices_np = np.array(kv_cache_block_copies, dtype=np.int64)
++    pairs = indices_np.tolist()
++    source_ids = {source for source, _ in pairs}
++    destination_ids = [destination for _, destination in pairs]
++    # Native asynchronous copies have the same RHS-snapshot semantics only
++    # when destinations are unique and never overwrite another source row.
++    direct_plan = (
++        len(destination_ids) == len(set(destination_ids))
++        and not source_ids.intersection(destination_ids)
++        and all(0 <= source < num_blocks and 0 <= destination < num_blocks
++                for source, destination in pairs)
++    )
++    copy_blocks = getattr(torch.ops._C_cache_ops, "swap_blocks", None)
++    direct_plan = direct_plan and callable(copy_blocks)
++    indices_cpu = torch.from_numpy(indices_np) if direct_plan else None
+     indices: torch.Tensor | None = None
++    first_device = None
+     seen: set[tuple[torch.device, int]] = set()
+     copied_storages: set[tuple[torch.device, int]] = set()
+     for cache in kv_caches:
+-        # Layers sharing KV (cross-layer sharing) alias the same view; copy it
+-        # once. data_ptr distinguishes per-layer views of a shared allocation.
++        # Keep per-view deduplication distinct from whole-storage deduplication.
+         key = (cache.device, cache.data_ptr())
+         if key in seen:
+             continue
+         seen.add(key)
+-
+-        if indices is None:
+-            indices = async_tensor_h2d(indices_np, device=cache.device)
+-        assert cache.device == indices.device
+-        src, dst = indices.unbind(dim=1)
++        if first_device is None:
++            first_device = cache.device
++        assert cache.device == first_device
+ 
+         kernel_blocks_per_block, remainder = divmod(cache.shape[0], num_blocks)
+         assert remainder == 0, (
+@@ -941,7 +953,8 @@ def copy_kv_cache_blocks_inplace(
+         scheduler_block_stride = (
+             cache.stride(0) * cache.element_size() * kernel_blocks_per_block
+         )
+-        if storage.nbytes() == num_blocks * scheduler_block_stride:
++        raw_storage = storage.nbytes() == num_blocks * scheduler_block_stride
++        if raw_storage:
+             if storage_key in copied_storages:
+                 continue
+             copied_storages.add(storage_key)
+@@ -949,10 +962,22 @@ def copy_kv_cache_blocks_inplace(
+             blocks.set_(storage)
+             blocks = blocks.view(num_blocks, -1)
+         else:
+-            # Fold virtual block splitting into the shape so that dim 0 counts
+-            # scheduler blocks; unflatten of dim 0 is always a view.
+             blocks = cache.unflatten(0, (num_blocks, kernel_blocks_per_block))
+-        blocks[dst] = blocks[src]
++
++        if (direct_plan and raw_storage and cache.device.type == "cuda"
++                and blocks.is_contiguous()):
++            # The existing host binding reads the CPU mapping before returning
++            # and submits D2D copies on the current CUDA stream. The model keeps
++            # both source and destination storage alive, including Graph users.
++            copy_blocks(blocks, blocks, scheduler_block_stride, indices_cpu)
++        else:
++            # Preserve the original gather snapshot for all other cases,
++            # including absent native operators and non-contiguous views.
++            if indices is None:
++                indices = async_tensor_h2d(indices_np, device=cache.device)
++            assert cache.device == indices.device
++            src, dst = indices.unbind(dim=1)
++            blocks[dst] = blocks[src]
+ 
+ 
+ def is_uniform_query_len(num_reqs: int, num_tokens: int, max_query_len: int) -> bool:
+diff --git a/vllm/v1/worker/windows_memory.py b/vllm/v1/worker/windows_memory.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bbe6318c6d8b39492f10145d8c2675e196688855
+--- /dev/null
++++ b/vllm/v1/worker/windows_memory.py
+@@ -0,0 +1,92 @@
++"""Opt-in worker-owned scalar CUDA memory observations, outside request timing.
++
++No Tensor creation/copy, CUDA initialization, synchronization, peak reset or
++model execution. This does not measure total UMA/Windows physical memory.
++"""
++import functools
++import json
++import os
++from pathlib import Path
++import threading
++import time
++import uuid
++
++
++def _output_directory():
++    value = os.environ.get("MBX_WORKER_MEMORY_REPORT_DIR")
++    if not value:
++        return None
++    root = next((parent for parent in Path(__file__).resolve().parents
++                 if (parent / "sources.lock.json").is_file() and (parent / ".venv").is_dir()), None)
++    if root is None:
++        raise RuntimeError("Cannot identify task-owned memory observation root")
++    directory = Path(value).resolve()
++    if not directory.is_relative_to(root / "results"):
++        raise RuntimeError("Worker memory records must stay inside owned task results")
++    return directory
++
++
++def snapshot(owner, phase, *, error=None, torch_module=None):
++    record = dict(status="worker_memory_observation_disabled", phase=str(phase), pid=os.getpid(),
++        thread_id=threading.get_ident(), monotonic_seconds=time.monotonic(),
++        tensor_copies=False, Tensor_allocations=False, synchronization_added=False,
++        peak_reset_added=False, physical_UMA_measurement=False,
++        peak_scope="Ambient original Torch peak counters; original engine may reset them during profiling")
++    if error is not None:
++        record["observed_failure"] = repr(error)
++    try:
++        directory = _output_directory()
++        if directory is None:
++            return record
++        if torch_module is None:
++            import torch as torch_module
++        record["CUDA_initialized"] = bool(torch_module.cuda.is_initialized())
++        worker = vars(owner).get("worker", owner)
++        record["owner_class"] = type(worker).__module__ + "." + type(worker).__qualname__
++        device = getattr(worker, "device", None)
++        record["device"] = str(device)
++        record["rank"] = getattr(worker, "rank", None)
++        values = {}
++        errors = {}
++        if record["CUDA_initialized"]:
++            for name in ("memory_allocated", "max_memory_allocated", "memory_reserved", "max_memory_reserved"):
++                try:
++                    values[name + "_bytes"] = int(getattr(torch_module.cuda, name)(device))
++                except Exception as failure:
++                    errors[name] = repr(failure)
++            try:
++                free, total = torch_module.cuda.mem_get_info(device)
++                values.update(device_free_bytes=int(free), device_total_bytes=int(total))
++            except Exception as failure:
++                errors["mem_get_info"] = repr(failure)
++        status = ("worker_CUDA_not_initialized_no_memory_queries" if not record["CUDA_initialized"] else
++                  "observed_worker_scalar_memory" if not errors else "partial_worker_memory_observation")
++        record.update(status=status,
++            values=values, query_errors=errors,
++            allocator_scope="This worker process Torch allocator only; excludes some native allocations",
++            device_free_scope="Whole CUDA device at query time, including other processes/native allocations")
++        directory.mkdir(parents=True, exist_ok=True)
++        path = directory / ("worker-" + str(record["pid"]) + "-" + uuid.uuid4().hex + ".json")
++        record["path"] = str(path)
++        with path.open("x", encoding="utf-8") as stream:
++            json.dump(record, stream, indent=2)
++            stream.write("\n")
++    except Exception as failure:
++        record.update(status="failed_worker_memory_observation_only", observation_error=repr(failure))
++    return record
++
++
++def memory_boundary(phase):
++    def decorate(function):
++        @functools.wraps(function)
++        def invoke(owner, *args, **kwargs):
++            snapshot(owner, phase + ":before")
++            try:
++                result = function(owner, *args, **kwargs)
++            except BaseException as primary:
++                snapshot(owner, phase + ":failed", error=primary)
++                raise
++            snapshot(owner, phase + ":after")
++            return result
++        return invoke
++    return decorate
+diff --git a/vllm/v1/worker/worker_base.py b/vllm/v1/worker/worker_base.py
+index 95a0c3475d4da9a8beedfe55968cda6da8597d42..bd3c78e9421df00987b3f4379034e6b02d41f74b 100644
+--- a/vllm/v1/worker/worker_base.py
++++ b/vllm/v1/worker/worker_base.py
+@@ -269,6 +269,12 @@ class WorkerWrapperBase:
+         )
+         self.vllm_config = vllm_config
+ 
++        from vllm._rtx_spark.optimizations.compilation import (
++            prepare_compilation_policy,
++        )
++
++        prepare_compilation_policy(vllm_config)
++
+         vllm_config.enable_trace_function_call_for_thread()
+ 
+         from vllm.plugins import load_general_plugins
+diff --git a/vllm/vllm_flash_attn/_fa2_windows_abi.py b/vllm/vllm_flash_attn/_fa2_windows_abi.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d70dd5eb06adf81929396a95190b5c4494a6b257
+--- /dev/null
++++ b/vllm/vllm_flash_attn/_fa2_windows_abi.py
+@@ -0,0 +1,45 @@
++"""Original vLLM FA2 dense-varlen schema to NVIDIA's existing ARM64 kernel ABI."""
++
++# Exact schema from vLLM's pinned flash-attention 9cd61de/flash_api_torch_lib.cpp.
++SCHEMA = (
++    "varlen_fwd(Tensor! q, Tensor k, Tensor v, Tensor!? out, Tensor cu_seqlens_q, "
++    "Tensor cu_seqlens_k, Tensor? seqused_k, Tensor? leftpad_k, Tensor? block_table, Tensor? alibi_slopes, "
++    "int max_seqlen_q, int max_seqlen_k, float p_dropout, float softmax_scale, bool zero_tensors, "
++    "bool is_causal, int window_size_left, int window_size_right, float softcap, bool return_softmax, "
++    "int num_splits, Tensor? gen) -> Tensor[]"
++)
++
++
++def make_varlen_fwd(native_varlen_fwd):
++    def varlen_fwd(
++        q, k, v, out, cu_seqlens_q, cu_seqlens_k, seqused_k, leftpad_k,
++        block_table, alibi_slopes, max_seqlen_q, max_seqlen_k,
++        p_dropout, softmax_scale, zero_tensors, is_causal,
++        window_size_left, window_size_right, softcap, return_softmax,
++        num_splits, gen,
++    ):
++        if gen is not None:
++            raise ValueError("Original vLLM FA2 compatibility generator must be None")
++        result = native_varlen_fwd(
++            q, k, v, out, cu_seqlens_q, cu_seqlens_k, seqused_k, leftpad_k,
++            block_table, alibi_slopes, max_seqlen_q, max_seqlen_k,
++            p_dropout, softmax_scale, zero_tensors, is_causal,
++            window_size_left, window_size_right, softcap, return_softmax,
++            gen, num_splits,
++        )
++        if not isinstance(result, (tuple, list)) or len(result) != 4:
++            raise RuntimeError("NVIDIA FA2 native varlen ABI did not return the documented four tensors")
++        actual_out, softmax_lse, _softmax_or_empty, _rng_state = result
++        if out is not None and actual_out.data_ptr() != out.data_ptr():
++            raise RuntimeError("NVIDIA FA2 did not preserve the original caller-provided output buffer")
++        return [actual_out, softmax_lse]
++
++    return varlen_fwd
++
++
++def register(torch, native):
++    library = torch.library.Library("_vllm_fa2_C", "FRAGMENT")
++    library.define(SCHEMA)
++    forward = make_varlen_fwd(native.varlen_fwd)
++    library.impl("varlen_fwd", forward, "CUDA")
++    return library, forward
+diff --git a/vllm/vllm_flash_attn/_vllm_fa2_C.py b/vllm/vllm_flash_attn/_vllm_fa2_C.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea096fa1be0c3e9d1bcfbc686059151a9f5e3cff
+--- /dev/null
++++ b/vllm/vllm_flash_attn/_vllm_fa2_C.py
+@@ -0,0 +1,27 @@
++"""Windows host boundary for NVIDIA's native ARM64 FA2 dense varlen kernel.
++
++The original vLLM interface imports this module and calls its original op.
++Only dense varlen is registered; vLLM sparse/kvcache extension coverage is not
++claimed. Native module and dispatcher registrations live for this process.
++"""
++
++import importlib.metadata
++import sys
++import sysconfig
++
++import torch
++
++from ._fa2_windows_abi import register
++
++if sys.platform != "win32" or sysconfig.get_platform() != "win-arm64":
++    raise ImportError("This host binding is for native Windows ARM64 only")
++if importlib.metadata.version("flash-attn") != "2.8.4+cu13torch2.14":
++    raise ImportError("Require the reviewed NVIDIA ARM64 FA2 2.8.4/cu13/torch2.14 wheel")
++if not torch.__version__.startswith("2.14.") or torch.version.cuda != "13.4":
++    raise ImportError("Require the reviewed Torch2.14/CUDA13.4 runtime")
++
++# Torch must load first so its native dependencies are available.
++import flash_attn_2_cuda as _native
++
++_LIBRARY, _FORWARD = register(torch, _native)
++WINDOWS_NATIVE_DENSE_VARLEN_ONLY = True
+diff --git a/vllm/vllm_flash_attn/layers/rotary.py b/vllm/vllm_flash_attn/layers/rotary.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..43e82bf602311be97dd75db4efb0864c285b88bd
+--- /dev/null
++++ b/vllm/vllm_flash_attn/layers/rotary.py
+@@ -0,0 +1,530 @@
++# Adapted from https://github.com/vllm-project/flash-attention/blob/main/flash_attn/layers/rotary.py
++# Modified lines are marked with `# modified from original` comment
++# Copyright (c) 2023, Tri Dao.
++
++import math
++from typing import Optional, Tuple, Union
++
++import torch
++from einops import rearrange, repeat
++from ..ops.triton.rotary import apply_rotary   # modified from original
++
++
++def rotate_half(x, interleaved=False):
++    if not interleaved:
++        x1, x2 = x.chunk(2, dim=-1)
++        return torch.cat((-x2, x1), dim=-1)
++    else:
++        x1, x2 = x[..., ::2], x[..., 1::2]
++        return rearrange(torch.stack((-x2, x1), dim=-1), "... d two -> ... (d two)", two=2)
++
++
++def apply_rotary_emb_torch(x, cos, sin, interleaved=False):
++    """
++    x: (batch_size, seqlen, nheads, headdim)
++    cos, sin: (seqlen, rotary_dim / 2) or (batch_size, seqlen, rotary_dim / 2)
++    """
++    ro_dim = cos.shape[-1] * 2
++    assert ro_dim <= x.shape[-1]
++    cos = repeat(cos, "... d -> ... 1 (2 d)" if not interleaved else "... d -> ... 1 (d 2)")
++    sin = repeat(sin, "... d -> ... 1 (2 d)" if not interleaved else "... d -> ... 1 (d 2)")
++    return torch.cat(
++        [x[..., :ro_dim] * cos + rotate_half(x[..., :ro_dim], interleaved) * sin, x[..., ro_dim:]],
++        dim=-1,
++    )
++
++
++class ApplyRotaryEmb(torch.autograd.Function):
++    @staticmethod
++    def forward(
++        ctx,
++        x,
++        cos,
++        sin,
++        interleaved=False,
++        inplace=False,
++        seqlen_offsets: Union[int, torch.Tensor] = 0,
++        cu_seqlens: Optional[torch.Tensor] = None,
++        max_seqlen: Optional[int] = None,
++    ):
++        out = apply_rotary(
++            x,
++            cos,
++            sin,
++            seqlen_offsets=seqlen_offsets,
++            cu_seqlens=cu_seqlens,
++            max_seqlen=max_seqlen,
++            interleaved=interleaved,
++            inplace=inplace,
++        )
++        if isinstance(seqlen_offsets, int):
++            ctx.save_for_backward(cos, sin, cu_seqlens)  # Can't save int with save_for_backward
++            ctx.seqlen_offsets = seqlen_offsets
++        else:
++            ctx.save_for_backward(cos, sin, cu_seqlens, seqlen_offsets)
++            ctx.seqlen_offsets = None
++        ctx.interleaved = interleaved
++        ctx.inplace = inplace
++        ctx.max_seqlen = max_seqlen
++        return out if not inplace else x
++
++    @staticmethod
++    def backward(ctx, do):
++        seqlen_offsets = ctx.seqlen_offsets
++        if seqlen_offsets is None:
++            cos, sin, cu_seqlens, seqlen_offsets = ctx.saved_tensors
++        else:
++            cos, sin, cu_seqlens = ctx.saved_tensors
++        # TD [2023-09-02]: For some reason Triton (2.0.0.post1) errors with
++        # "[CUDA]: invalid device context", and cloning makes it work. Idk why. Triton 2.1.0 works.
++        if not ctx.interleaved and not ctx.inplace:
++            do = do.clone()
++        dx = apply_rotary(
++            do,
++            cos,
++            sin,
++            seqlen_offsets=seqlen_offsets,
++            cu_seqlens=cu_seqlens,
++            max_seqlen=ctx.max_seqlen,
++            interleaved=ctx.interleaved,
++            inplace=ctx.inplace,
++            conjugate=True,
++        )
++        return dx, None, None, None, None, None, None, None
++
++
++def apply_rotary_emb(
++    x,
++    cos,
++    sin,
++    interleaved=False,
++    inplace=False,
++    seqlen_offsets: Union[int, torch.Tensor] = 0,
++    cu_seqlens: Optional[torch.Tensor] = None,
++    max_seqlen: Optional[int] = None,
++):
++    """
++    Arguments:
++        x: (batch_size, seqlen, nheads, headdim) if cu_seqlens is None
++            else (total_seqlen, nheads, headdim)
++        cos, sin: (seqlen_rotary, rotary_dim / 2)
++        interleaved: if True, rotate pairs of even and odd dimensions (GPT-J style) instead
++            of 1st half and 2nd half (GPT-NeoX style).
++        inplace: if True, apply rotary embedding in-place.
++        seqlen_offsets: (batch_size,) or int. Each sequence in x is shifted by this amount.
++            Most commonly used in inference when we have KV cache.
++        cu_seqlens: (batch + 1,) or None
++        max_seqlen: int
++    Return:
++        out: (batch_size, seqlen, nheads, headdim) if cu_seqlens is None
++            else (total_seqlen, nheads, headdim)
++    rotary_dim must be <= headdim
++    Apply rotary embedding to the first rotary_dim of x.
++    """
++    return ApplyRotaryEmb.apply(
++        x, cos, sin, interleaved, inplace, seqlen_offsets, cu_seqlens, max_seqlen
++    )
++
++
++# For backward compatibility
++apply_rotary_emb_func = apply_rotary_emb
++
++
++class ApplyRotaryEmbQKV_(torch.autograd.Function):
++    @staticmethod
++    def forward(
++        ctx,
++        qkv,
++        cos,
++        sin,
++        cos_k=None,
++        sin_k=None,
++        interleaved=False,
++        seqlen_offsets: Union[int, torch.Tensor] = 0,
++        num_heads_q: Union[int] = None,
++    ):
++        if cos_k is None and sin_k is None and qkv.is_contiguous():
++            # Call 1 kernel instead of 2 kernels
++            # We need qkv to be contiguous so that when we reshape to combine (3, nheads)
++            # dimensions, we get the same tensor
++            if qkv.dim() == 5:
++                batch, seqlen, three, nheads, headdim = qkv.shape
++                assert three == 3
++                # qk = rearrange(qkv[:, :, :2], "b s t h d -> b s (t h) d")
++                qk = qkv[:, :, :2].reshape(batch, seqlen, -1, headdim)
++            else:
++                assert qkv.dim() == 4
++                assert num_heads_q is not None
++                num_heads_k = (qkv.shape[2] - num_heads_q) // 2
++                assert qkv.shape[2] == num_heads_q + 2 * num_heads_k
++                qk = qkv[:, :, :num_heads_q + num_heads_k]
++            apply_rotary(
++                qk, cos, sin, seqlen_offsets=seqlen_offsets, interleaved=interleaved, inplace=True
++            )
++        else:
++            cos_k = cos if cos_k is None else cos_k
++            sin_k = sin if sin_k is None else sin_k
++            if qkv.dim() == 5:
++                q, k = qkv[:, :, 0], qkv[:, :, 1]
++            else:
++                assert qkv.dim() == 4
++                assert num_heads_q is not None
++                num_heads_k = (qkv.shape[2] - num_heads_q) // 2
++                assert qkv.shape[2] == num_heads_q + 2 * num_heads_k
++                q, k = qkv[:, :, :num_heads_q], qkv[:, :, num_heads_q : num_heads_q + num_heads_k]
++            apply_rotary(q, cos, sin, seqlen_offsets, interleaved=interleaved, inplace=True)
++            apply_rotary(k, cos_k, sin_k, seqlen_offsets, interleaved=interleaved, inplace=True)
++            ctx.save_for_backward(cos, sin, cos_k, sin_k)
++        if isinstance(seqlen_offsets, int):
++            ctx.save_for_backward(cos, sin, cos_k, sin_k)
++            ctx.seqlen_offsets = seqlen_offsets
++        else:
++            ctx.save_for_backward(cos, sin, cos_k, sin_k, seqlen_offsets)
++            ctx.seqlen_offsets = None
++        ctx.interleaved = interleaved
++        ctx.num_heads_q = num_heads_q
++        return qkv
++
++    @staticmethod
++    def backward(ctx, dqkv):
++        seqlen_offsets = ctx.seqlen_offsets
++        if seqlen_offsets is None:
++            cos, sin, cos_k, sin_k, seqlen_offsets = ctx.saved_tensors
++        else:
++            cos, sin, cos_k, sin_k = ctx.saved_tensors
++        if cos_k is None and sin_k is None and dqkv.is_contiguous():
++            # Call 1 kernel instead of 2 kernels
++            # We need dqkv to be contiguous so that when we reshape to combine (3, nheads)
++            # dimensions, we get the same tensor
++            if dqkv.dim() == 5:
++                dqk = rearrange(dqkv[:, :, :2], "b s t h d -> b s (t h) d")
++            else:
++                assert dqkv.dim() == 4
++                assert ctx.num_heads_q is not None
++                num_heads_k = (dqkv.shape[2] - ctx.num_heads_q) // 2
++                assert dqkv.shape[2] == ctx.num_heads_q + 2 * num_heads_k
++                dqk = dqkv[:, :, : ctx.num_heads_q + num_heads_k]
++            apply_rotary(
++                dqk,
++                cos,
++                sin,
++                seqlen_offsets=seqlen_offsets,
++                interleaved=ctx.interleaved,
++                inplace=True,
++                conjugate=True,
++            )
++        else:
++            cos_k = cos if cos_k is None else cos_k
++            sin_k = sin if sin_k is None else sin_k
++            if dqkv.dim() == 5:
++                dq, dk = dqkv[:, :, 0], dqkv[:, :, 1]
++            else:
++                assert dqkv.dim() == 4
++                assert ctx.num_heads_q is not None
++                num_heads_k = (dqkv.shape[2] - ctx.num_heads_q) // 2
++                assert dqkv.shape[2] == ctx.num_heads_q + 2 * num_heads_k
++                dq = dqkv[:, :, : ctx.num_heads_q]
++                dk = dqkv[:, :, ctx.num_heads_q : ctx.num_heads_q + num_heads_k]
++            apply_rotary(
++                dq,
++                cos,
++                sin,
++                seqlen_offsets,
++                interleaved=ctx.interleaved,
++                inplace=True,
++                conjugate=True,
++            )
++            apply_rotary(
++                dk,
++                cos_k,
++                sin_k,
++                seqlen_offsets,
++                interleaved=ctx.interleaved,
++                inplace=True,
++                conjugate=True,
++            )
++        return dqkv, None, None, None, None, None, None, None
++
++
++def apply_rotary_emb_qkv_(
++    qkv,
++    cos,
++    sin,
++    cos_k=None,
++    sin_k=None,
++    interleaved=False,
++    seqlen_offsets: Union[int, torch.Tensor] = 0,
++    num_heads_q: Optional[int] = None,
++):
++    """
++    Arguments:
++        qkv: (batch_size, seqlen, 3, nheads, headdim) or (batch_size, seqlen, num_heads_q + 2 * num_heads_k, headdim).
++            If qkv has shape (batch_size, seqlen, num_heads_q + 2 * num_heads_k, headdim) (e.g. MQA / GQA),
++            then num_heads_q must be provided.
++        cos, sin: (seqlen, rotary_dim / 2)
++        cos_k, sin_k: (seqlen, rotary_dim / 2), optional
++        interleaved: if True, rotate pairs of even and odd dimensions (GPT-J style) instead of
++            1st half and 2nd half (GPT-NeoX style).
++        seqlen_offsets: (batch_size,) or int. Each sequence in Q and K is shifted by this amount.
++            Most commonly used in inference when we have KV cache.
++    Return:
++        qkv: (batch_size, seqlen, 3, nheads, headdim) or (batch_size, seqlen, num_heads_q + 2 * num_heads_k, headdim)
++    rotary_dim must be <= headdim
++    Apply rotary embedding *inplace* to the first rotary_dim of Q and K.
++    """
++    return ApplyRotaryEmbQKV_.apply(
++        qkv, cos, sin, cos_k, sin_k, interleaved, seqlen_offsets, num_heads_q
++    )
++
++
++class ApplyRotaryEmbKV_(torch.autograd.Function):
++    @staticmethod
++    def forward(ctx, kv, cos, sin, interleaved=False, seqlen_offsets: Union[int, torch.Tensor] = 0):
++        batch, seqlen, two, nheads, headdim = kv.shape
++        assert two == 2
++        k = kv[:, :, 0]
++        apply_rotary(
++            k, cos, sin, seqlen_offsets=seqlen_offsets, interleaved=interleaved, inplace=True
++        )
++        if isinstance(seqlen_offsets, int):
++            ctx.save_for_backward(cos, sin)  # Can't save int with save_for_backward
++            ctx.seqlen_offsets = seqlen_offsets
++        else:
++            ctx.save_for_backward(cos, sin, seqlen_offsets)
++            ctx.seqlen_offsets = None
++        ctx.interleaved = interleaved
++        return kv
++
++    @staticmethod
++    def backward(ctx, dkv):
++        seqlen_offsets = ctx.seqlen_offsets
++        if seqlen_offsets is None:
++            cos, sin, seqlen_offsets = ctx.saved_tensors
++        else:
++            cos, sin = ctx.saved_tensors
++        apply_rotary(
++            dkv[:, :, 0],
++            cos,
++            sin,
++            seqlen_offsets=seqlen_offsets,
++            interleaved=ctx.interleaved,
++            inplace=True,
++            conjugate=True,
++        )
++        return dkv, None, None, None, None
++
++
++apply_rotary_emb_kv_ = ApplyRotaryEmbKV_.apply
++
++
++def apply_rotary_emb_kv_(
++    kv,
++    cos,
++    sin,
++    interleaved=False,
++    seqlen_offsets: Union[int, torch.Tensor] = 0,
++):
++    """
++    Arguments:
++        kv: (batch_size, seqlen, 2, nheads, headdim)
++        cos, sin: (seqlen, rotary_dim / 2)
++        interleaved: if True, rotate pairs of even and odd dimensions (GPT-J style) instead of
++            1st half and 2nd half (GPT-NeoX style).
++        seqlen_offsets: (batch_size,) or int. Each sequence in Q and K is shifted by this amount.
++            Most commonly used in inference when we have KV cache.
++    Return:
++        kv: (batch_size, seqlen, 2, nheads, headdim)
++    rotary_dim must be <= headdim
++    Apply rotary embedding *inplace* to the first rotary_dim of K.
++    """
++    return ApplyRotaryEmbKV_.apply(kv, cos, sin, interleaved, seqlen_offsets)
++
++
++class RotaryEmbedding(torch.nn.Module):
++    """
++    The rotary position embeddings from RoFormer_ (Su et. al).
++    A crucial insight from the method is that the query and keys are
++    transformed by rotation matrices which depend on the relative positions.
++
++    Other implementations are available in the Rotary Transformer repo_ and in
++    GPT-NeoX_, GPT-NeoX was an inspiration
++
++    .. _RoFormer: https://arxiv.org/abs/2104.09864
++    .. _repo: https://github.com/ZhuiyiTechnology/roformer
++    .. _GPT-NeoX: https://github.com/EleutherAI/gpt-neox
++
++    If scale_base is not None, this implements XPos (Sun et al., https://arxiv.org/abs/2212.10554).
++    A recommended value for scale_base is 512: https://github.com/HazyResearch/flash-attention/issues/96
++    Reference: https://github.com/sunyt32/torchscale/blob/main/torchscale/component/xpos_relative_position.py
++    """
++
++    def __init__(
++        self,
++        dim: int,
++        base=10000.0,
++        interleaved=False,
++        scale_base=None,
++        pos_idx_in_fp32=True,
++        device=None,
++    ):
++        """
++        interleaved: if True, rotate pairs of even and odd dimensions (GPT-J style) instead
++            of 1st half and 2nd half (GPT-NeoX style).
++        pos_idx_in_fp32: if True, the position indices [0.0, ..., seqlen - 1] are in fp32,
++            otherwise they might be in lower precision.
++            This option was added because previously (before 2023-07-02), when we construct
++            the position indices, we use the dtype of self.inv_freq. In most cases this would
++            be fp32, but if the model is trained in pure bf16 (not mixed precision), then
++            self.inv_freq would be bf16, and the position indices are also in bf16.
++            Because of the limited precision of bf16 (e.g. 1995.0 is rounded to 2000.0), the
++            embeddings for some positions will coincide.
++            To maintain compatibility with models previously trained in pure bf16,
++            we add this option.
++        """
++        super().__init__()
++        self.dim = dim
++        self.base = float(base)
++        self.pos_idx_in_fp32 = pos_idx_in_fp32
++        # Generate and save the inverse frequency buffer (non trainable)
++        inv_freq = self._compute_inv_freq(device)
++        self.register_buffer("inv_freq", inv_freq, persistent=False)
++        self.interleaved = interleaved
++        self.scale_base = scale_base
++        scale = (
++            (torch.arange(0, dim, 2, device=device, dtype=torch.float32) + 0.4 * dim) / (1.4 * dim)
++            if scale_base is not None
++            else None
++        )
++        self.register_buffer("scale", scale, persistent=False)
++
++        self._seq_len_cached = 0
++        self._cos_cached = None
++        self._sin_cached = None
++        self._cos_k_cached = None
++        self._sin_k_cached = None
++
++    def _compute_inv_freq(self, device=None):
++        return 1.0 / (
++            self.base
++            ** (torch.arange(0, self.dim, 2, device=device, dtype=torch.float32) / self.dim)
++        )
++
++    def _update_cos_sin_cache(self, seqlen, device=None, dtype=None):
++        # Reset the tables if the sequence length has changed,
++        # if we're on a new device (possibly due to tracing for instance),
++        # or if we're switching from inference mode to training
++        if (
++            seqlen > self._seq_len_cached
++            or self._cos_cached is None
++            or self._cos_cached.device != device
++            or self._cos_cached.dtype != dtype
++            or (self.training and self._cos_cached.is_inference())
++        ):
++            self._seq_len_cached = seqlen
++            # We want fp32 here, not self.inv_freq.dtype, since the model could be loaded in bf16
++            # And the output of arange can be quite large, so bf16 would lose a lot of precision.
++            # However, for compatibility reason, we add an option to use the dtype of self.inv_freq.
++            if self.pos_idx_in_fp32:
++                t = torch.arange(seqlen, device=device, dtype=torch.float32)
++                # We want fp32 here as well since inv_freq will be multiplied with t, and the output
++                # will be large. Having it in bf16 will lose a lot of precision and cause the
++                # cos & sin output to change significantly.
++                # We want to recompute self.inv_freq if it was not loaded in fp32
++                if self.inv_freq.dtype != torch.float32:
++                    inv_freq = self._compute_inv_freq(device=device)
++                else:
++                    inv_freq = self.inv_freq
++            else:
++                t = torch.arange(seqlen, device=device, dtype=self.inv_freq.dtype)
++                inv_freq = self.inv_freq
++            # Don't do einsum, it converts fp32 to fp16 under AMP
++            # freqs = torch.einsum("i,j->ij", t, self.inv_freq)
++            freqs = torch.outer(t, inv_freq)
++            if self.scale is None:
++                self._cos_cached = torch.cos(freqs).to(dtype)
++                self._sin_cached = torch.sin(freqs).to(dtype)
++            else:
++                power = (
++                    torch.arange(seqlen, dtype=self.scale.dtype, device=self.scale.device)
++                    - seqlen // 2
++                ) / self.scale_base
++                scale = self.scale.to(device=power.device) ** rearrange(power, "s -> s 1")
++                # We want the multiplication by scale to happen in fp32
++                self._cos_cached = (torch.cos(freqs) * scale).to(dtype)
++                self._sin_cached = (torch.sin(freqs) * scale).to(dtype)
++                self._cos_k_cached = (torch.cos(freqs) / scale).to(dtype)
++                self._sin_k_cached = (torch.sin(freqs) / scale).to(dtype)
++
++    def forward(
++        self,
++        qkv: torch.Tensor,
++        kv: Optional[torch.Tensor] = None,
++        seqlen_offset: Union[int, torch.Tensor] = 0,
++        max_seqlen: Optional[int] = None,
++        num_heads_q: Optional[int] = None,
++    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
++        """
++        qkv: (batch, seqlen, 3, nheads, headdim) or (batch, seqlen, num_heads_q + 2 * num_heads_k, headdim)
++            if kv is none, else it's just q of shape (batch, seqlen, nheads, headdim).
++            If qkv has shape (batch, seqlen, num_heads_q + 2 * num_heads_k, headdim) (e.g. MQA / GQA),
++            then num_heads_q must be provided.
++        kv: (batch, seqlen, 2, nheads, headdim)
++        seqlen_offset: (batch_size,) or int. Each sequence in x is shifted by this amount.
++            Most commonly used in inference when we have KV cache.
++            If it's a tensor of shape (batch_size,), then to update the cos / sin cache, one
++            should pass in max_seqlen, which will update the cos / sin cache up to that length.
++        Apply rotary embedding *inplace* to qkv and / or kv.
++        """
++        seqlen = qkv.shape[1]
++        if max_seqlen is not None:
++            self._update_cos_sin_cache(max_seqlen, device=qkv.device, dtype=qkv.dtype)
++        elif isinstance(seqlen_offset, int):
++            self._update_cos_sin_cache(seqlen + seqlen_offset, device=qkv.device, dtype=qkv.dtype)
++        if kv is None:
++            if self.scale is None:
++                return apply_rotary_emb_qkv_(
++                    qkv,
++                    self._cos_cached,
++                    self._sin_cached,
++                    interleaved=self.interleaved,
++                    seqlen_offsets=seqlen_offset,
++                    num_heads_q=num_heads_q,
++                )
++            else:
++                return apply_rotary_emb_qkv_(
++                    qkv,
++                    self._cos_cached,
++                    self._sin_cached,
++                    self._cos_k_cached,
++                    self._sin_k_cached,
++                    interleaved=self.interleaved,
++                    seqlen_offsets=seqlen_offset,
++                    num_heads_q=num_heads_q,
++                )
++        else:
++            q = qkv
++            q = apply_rotary_emb_func(
++                q,
++                self._cos_cached,
++                self._sin_cached,
++                interleaved=self.interleaved,
++                inplace=True,
++                seqlen_offsets=seqlen_offset,
++            )
++            if self.scale is None:
++                kv = apply_rotary_emb_kv_(
++                    kv,
++                    self._cos_cached,
++                    self._sin_cached,
++                    interleaved=self.interleaved,
++                    seqlen_offsets=seqlen_offset,
++                )
++            else:
++                kv = apply_rotary_emb_kv_(
++                    kv,
++                    self._cos_k_cached,
++                    self._sin_k_cached,
++                    interleaved=self.interleaved,
++                    seqlen_offsets=seqlen_offset,
++                )
++            return q, kv
+diff --git a/vllm/vllm_flash_attn/ops/triton/rotary.py b/vllm/vllm_flash_attn/ops/triton/rotary.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..95c6c5996bb4c7a1840d72f1324f2fb34777de50
+--- /dev/null
++++ b/vllm/vllm_flash_attn/ops/triton/rotary.py
+@@ -0,0 +1,229 @@
++# Copy from https://github.com/vllm-project/flash-attention/blob/main/flash_attn/ops/triton/rotary.py
++# Copyright (c) 2023, Tri Dao.
++
++from typing import Optional, Union
++
++import torch
++
++import triton
++import triton.language as tl
++
++
++@triton.jit
++def rotary_kernel(
++    OUT,  # Pointers to matrices
++    X,
++    COS,
++    SIN,
++    CU_SEQLENS,
++    SEQLEN_OFFSETS,  # this could be int or a pointer
++    # Matrix dimensions
++    seqlen,
++    rotary_dim,
++    seqlen_ro,
++    # strides
++    stride_out_batch,
++    stride_out_seqlen,
++    stride_out_nheads,
++    stride_out_headdim,
++    stride_x_batch,
++    stride_x_seqlen,
++    stride_x_nheads,
++    stride_x_headdim,
++    # Meta-parameters
++    BLOCK_K: tl.constexpr,
++    IS_SEQLEN_OFFSETS_TENSOR: tl.constexpr,
++    IS_VARLEN: tl.constexpr,
++    INTERLEAVED: tl.constexpr,
++    CONJUGATE: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++):
++    pid_m = tl.program_id(axis=0)
++    pid_head = tl.program_id(axis=1)
++    pid_batch = tl.program_id(axis=2)
++    rotary_dim_half = rotary_dim // 2
++
++    if not IS_VARLEN:
++        X = X + pid_batch * stride_x_batch + pid_head * stride_x_nheads
++        OUT = OUT + pid_batch * stride_out_batch + pid_head * stride_out_nheads
++    else:
++        start_idx = tl.load(CU_SEQLENS + pid_batch)
++        seqlen = tl.load(CU_SEQLENS + pid_batch + 1) - start_idx
++        X = X + start_idx * stride_x_seqlen + pid_head * stride_x_nheads
++        OUT = OUT + start_idx * stride_out_seqlen + pid_head * stride_out_nheads
++
++    if pid_m * BLOCK_M >= seqlen:
++        return
++    rm = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
++    if not IS_SEQLEN_OFFSETS_TENSOR:
++        rm_cs = rm + SEQLEN_OFFSETS
++    else:
++        rm_cs = rm + tl.load(SEQLEN_OFFSETS + pid_batch)
++    rk = tl.arange(0, BLOCK_K)
++    rk_half = tl.arange(0, BLOCK_K // 2)
++
++    if not INTERLEAVED:
++        # Load the 1st and 2nd halves of X, do calculation, then store to 1st and 2nd halves of OUT
++        X = X + (rm[:, None] * stride_x_seqlen + rk_half[None, :] * stride_x_headdim)
++        COS = COS + (rm_cs[:, None] * rotary_dim_half + rk_half[None, :])
++        SIN = SIN + (rm_cs[:, None] * rotary_dim_half + rk_half[None, :])
++        cos = tl.load(
++            COS, mask=(rm_cs[:, None] < seqlen_ro) & (rk_half[None, :] < rotary_dim_half), other=1.0
++        ).to(tl.float32)
++        sin = tl.load(
++            SIN, mask=(rm_cs[:, None] < seqlen_ro) & (rk_half[None, :] < rotary_dim_half), other=0.0
++        ).to(tl.float32)
++        x0 = tl.load(
++            X, mask=(rm[:, None] < seqlen) & (rk_half[None, :] < rotary_dim_half), other=0.0
++        ).to(tl.float32)
++        x1 = tl.load(
++            X + rotary_dim_half * stride_x_headdim,
++            mask=(rm[:, None] < seqlen) & (rk_half[None, :] < rotary_dim_half),
++            other=0.0,
++        ).to(tl.float32)
++        if CONJUGATE:
++            sin = -sin
++        o0 = x0 * cos - x1 * sin
++        o1 = x0 * sin + x1 * cos
++        # write back result
++        OUT = OUT + (rm[:, None] * stride_out_seqlen + rk_half[None, :] * stride_out_headdim)
++        tl.store(OUT, o0, mask=(rm[:, None] < seqlen) & (rk_half[None, :] < rotary_dim_half))
++        tl.store(
++            OUT + rotary_dim_half * stride_out_headdim,
++            o1,
++            mask=(rm[:, None] < seqlen) & (rk_half[None, :] < rotary_dim_half),
++        )
++    else:
++        # We don't want to load X[0, 2, 4, ...] and X[1, 3, 5, ...] separately since both are slow.
++        # Instead, we load x0 = X[0, 1, 2, 3, ...] and x1 = X[1, 0, 3, 2, ...].
++        # Loading x0 will be fast but x1 will be slow.
++        # Then we load cos = COS[0, 0, 1, 1, ...] and sin = SIN[0, 0, 1, 1, ...].
++        # Then we do the calculation and use tl.where to pick put the right outputs for the even
++        # and for the odd indices.
++        rk_swap = rk + ((rk + 1) % 2) * 2 - 1  # 1, 0, 3, 2, 5, 4, ...
++        rk_repeat = tl.arange(0, BLOCK_K) // 2
++        X0 = X + (rm[:, None] * stride_x_seqlen + rk[None, :] * stride_x_headdim)
++        X1 = X + (rm[:, None] * stride_x_seqlen + rk_swap[None, :] * stride_x_headdim)
++        COS = COS + (rm_cs[:, None] * rotary_dim_half + rk_repeat[None, :])
++        SIN = SIN + (rm_cs[:, None] * rotary_dim_half + rk_repeat[None, :])
++        cos = tl.load(
++            COS,
++            mask=(rm_cs[:, None] < seqlen_ro) & (rk_repeat[None, :] < rotary_dim_half),
++            other=1.0,
++        ).to(tl.float32)
++        sin = tl.load(
++            SIN,
++            mask=(rm_cs[:, None] < seqlen_ro) & (rk_repeat[None, :] < rotary_dim_half),
++            other=0.0,
++        ).to(tl.float32)
++        x0 = tl.load(X0, mask=(rm[:, None] < seqlen) & (rk[None, :] < rotary_dim), other=0.0).to(
++            tl.float32
++        )
++        x1 = tl.load(
++            X1, mask=(rm[:, None] < seqlen) & (rk_swap[None, :] < rotary_dim), other=0.0
++        ).to(tl.float32)
++        if CONJUGATE:
++            sin = -sin
++        x0_cos = x0 * cos
++        x1_sin = x1 * sin
++        out = tl.where(rk[None, :] % 2 == 0, x0_cos - x1_sin, x0_cos + x1_sin)
++        OUT = OUT + (rm[:, None] * stride_out_seqlen + rk[None, :] * stride_out_headdim)
++        tl.store(OUT, out, mask=(rm[:, None] < seqlen) & (rk[None, :] < rotary_dim))
++
++
++def apply_rotary(
++    x: torch.Tensor,
++    cos: torch.Tensor,
++    sin: torch.Tensor,
++    seqlen_offsets: Union[int, torch.Tensor] = 0,
++    cu_seqlens: Optional[torch.Tensor] = None,
++    max_seqlen: Optional[int] = None,
++    interleaved=False,
++    inplace=False,
++    conjugate=False,
++) -> torch.Tensor:
++    """
++    Arguments:
++        x: (batch, seqlen, nheads, headdim) if cu_seqlens is None
++            else (total_seqlen, nheads, headdim).
++        cos: (seqlen_ro, rotary_dim / 2)
++        sin: (seqlen_ro, rotary_dim / 2)
++        seqlen_offsets: integer or integer tensor of size (batch,)
++        cu_seqlens: (batch + 1,) or None
++        max_seqlen: int
++    Returns:
++        y: (batch, seqlen, nheads, headdim)
++    """
++    is_varlen = cu_seqlens is not None
++    if not is_varlen:
++        batch, seqlen, nheads, headdim = x.shape
++    else:
++        assert max_seqlen is not None, "If cu_seqlens is passed in, then max_seqlen must be passed"
++        total_seqlen, nheads, headdim = x.shape
++        batch_p_1 = cu_seqlens.shape[0]
++        batch = batch_p_1 - 1
++        seqlen = max_seqlen
++    seqlen_ro, rotary_dim = cos.shape
++    assert sin.shape == cos.shape
++    rotary_dim *= 2
++    assert rotary_dim <= headdim, "rotary_dim must be <= headdim"
++    assert headdim <= 256, "Only support headdim <= 256"
++    assert seqlen_ro >= seqlen, "seqlen_ro must be >= seqlen"
++
++    assert (
++        cos.dtype == sin.dtype
++    ), f"cos and sin must have the same dtype, got {cos.dtype} and {sin.dtype}"
++    assert (
++        x.dtype == cos.dtype
++    ), f"Input and cos/sin must have the same dtype, got {x.dtype} and {cos.dtype}"
++
++    cos, sin = cos.contiguous(), sin.contiguous()
++    if isinstance(seqlen_offsets, torch.Tensor):
++        assert seqlen_offsets.shape == (batch,)
++        assert seqlen_offsets.dtype in [torch.int32, torch.int64]
++        seqlen_offsets = seqlen_offsets.contiguous()
++    else:
++        assert seqlen_offsets + seqlen <= seqlen_ro
++
++    output = torch.empty_like(x) if not inplace else x
++    if rotary_dim < headdim and not inplace:
++        output[..., rotary_dim:].copy_(x[..., rotary_dim:])
++
++    BLOCK_K = (
++        32
++        if rotary_dim <= 32
++        else (64 if rotary_dim <= 64 else (128 if rotary_dim <= 128 else 256))
++    )
++    grid = lambda META: (triton.cdiv(seqlen, META["BLOCK_M"]), nheads, batch)  # noqa
++    BLOCK_M = 4 if interleaved else (8 if rotary_dim <= 128 else 4)
++
++    # Need this, otherwise Triton tries to launch from cuda:0 and we get
++    # ValueError: Pointer argument (at 0) cannot be accessed from Triton (cpu tensor?)
++    with torch.cuda.device(x.device.index):
++        rotary_kernel[grid](
++            output,  # data ptrs
++            x,
++            cos,
++            sin,
++            cu_seqlens,
++            seqlen_offsets,
++            seqlen,  # shapes
++            rotary_dim,
++            seqlen_ro,
++            output.stride(0) if not is_varlen else 0,  # batch_strides if not varlen else 0
++            output.stride(-3),  # seqlen_stride or total_seqlen_stride
++            output.stride(-2),  # nheads_stride
++            output.stride(-1),  # headdim_stride
++            x.stride(0) if not is_varlen else 0,  # batch_strides if not varlen else 0
++            x.stride(-3),  # seqlen stride or total_seqlen_stride
++            x.stride(-2),  # nheads stride
++            x.stride(-1),  # headdim stride
++            BLOCK_K,
++            isinstance(seqlen_offsets, torch.Tensor),
++            is_varlen,
++            interleaved,
++            conjugate,
++            BLOCK_M,
++            num_warps=2 if rotary_dim <= 64 else 4,
++        )
++    return output

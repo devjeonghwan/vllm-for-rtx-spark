@@ -1,0 +1,1014 @@
+diff --git a/vllm/config/speculative.py b/vllm/config/speculative.py
+index b916d7da2bed09362fbfd3593efb4d8f97abee3a..aff00ab9cc062ee9d0733d48875e367f8110d67b 100644
+--- a/vllm/config/speculative.py
++++ b/vllm/config/speculative.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
++from vllm._rtx_spark import dual_cohort
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import copy
+@@ -630,6 +631,8 @@ class SpeculativeConfig:
+             "dspark",
+         )
+         factors.append(uses_aux_hidden_states)
++        if dual_cohort.enabled():
++            factors.extend(('strict-dual-qwen4exp-hc4-v1', self.method))
+         if self.method == "dspark":
+             factors.append(self.enable_adaptive_verification)
+ 
+@@ -1947,9 +1950,20 @@ class SpeculativeConfig:
+         # TODO(ben): Refactor this so the naming is clearer
+         return self.method in ("eagle", "eagle3", "mtp", "dflash", "dspark")
+ 
++    def needs_eagle_block_drop(self) -> bool:
++        """Whether draft KV at a position depends on the next token.
++
++        EAGLE-style drafters build a position's draft KV from its hidden state
++        and the next token. DFlash/DSpark build it from the target hidden state
++        alone, so only EAGLE/EAGLE3/MTP require the trailing-block drop.
++        """
++        if dual_cohort.enabled() and self.use_dflash():
++            return True
++        return self.use_eagle() and not (self.use_dflash() or self.use_dspark())
++
+     def use_eagle_block_drop(self) -> bool:
+-        """Whether volatile trailing cache blocks should be discarded."""
+-        return self.use_eagle() and not self.disable_eagle_block_drop
++        """Whether the volatile trailing prefix-cache block should be dropped."""
++        return self.needs_eagle_block_drop() and not self.disable_eagle_block_drop
+ 
+     def use_dflash(self) -> bool:
+         return self.method == "dflash"
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+index 9ad0d4e65865cfb4b4299cece2d1ccc2ea54c52a..b49b514f353500e0bb135003bc3a352e118912c7 100644
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -307,6 +307,8 @@ class SchedulerOutput:
+     # Dynamic speculative decoding: optimal K chosen by scheduler.
+     # Number of spec tokens to schedule for the next step.
+     num_spec_tokens_to_schedule: int = 0
++    # A full-width measurement for this particular 16-request cohort.
++    rtx_c16_probe_epoch: int = 0
+ 
+     # Deprecated: cascade attention has been removed, so this is always empty.
+     # Kept for out-of-tree schedulers and workers.
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed9f36fb1f 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -81,6 +81,24 @@ from vllm.v1.utils import record_function_or_nullcontext
+ logger = init_logger(__name__)
+ 
+ 
++def _invalid_drafts_for_metrics(scheduler_output, model_runner_output):
++    """Merge grammar and worker tail cuts without changing scheduler reservations."""
++    invalid = scheduler_output.num_invalid_spec_tokens
++    widths = getattr(model_runner_output, "verified_draft_widths", None)
++    if widths is None:
++        return invalid
++    counts = dict(invalid or {})
++    drafts = scheduler_output.scheduled_spec_decode_tokens
++    for req_id, row in model_runner_output.req_id_to_index.items():
++        reserved = len(drafts.get(req_id, ()))
++        if reserved:
++            # Both cuts remove a suffix of the SAME reservation, so overlap
++            # counts once. An untrimmed valid grammar prefix remains measurable.
++            trimmed = reserved - widths[row]
++            counts[req_id] = min(reserved, max(0, trimmed, counts.get(req_id, 0)))
++    return counts
++
++
+ class Scheduler(SchedulerInterface):
+     def __init__(
+         self,
+@@ -94,6 +112,11 @@ class Scheduler(SchedulerInterface):
+         log_stats: bool = False,
+     ) -> None:
+         self.vllm_config = vllm_config
++        qwen_options = (vllm_config.additional_config or {}).get("rtx_spark", {})
++        self._rtx_short_prefill_burst = (
++            qwen_options.get("model") == "qwen3.8-flash-next"
++            and qwen_options.get("short_prefill_burst", False)
++        )
+         self.scheduler_config = vllm_config.scheduler_config
+         self.cache_config = vllm_config.cache_config
+         self.lora_config = vllm_config.lora_config
+@@ -304,6 +327,14 @@ class Scheduler(SchedulerInterface):
+         )
+         self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
+         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
++        options = (vllm_config.additional_config or {}).get("rtx_spark", {})
++        from vllm._rtx_spark.recipes.qwen3_8_flash_next.verification_budget import parse_costs
++
++        self._deep_c16 = None
++        if options.get("dflash2_greedy_deep_c16"):
++            from vllm._rtx_spark.recipes.qwen3_8_flash_next.deep_c16 import DeepBatch
++            self._deep_c16 = DeepBatch()
++        self._dflash_sampled_costs = parse_costs(options.get("dflash2_sampled_c1_query_cost_us"))
+         self.dynamic_sd_lookup: list[int] | None = None
+         if speculative_config is not None:
+             if speculative_config.num_speculative_tokens_per_batch_size:
+@@ -314,7 +345,10 @@ class Scheduler(SchedulerInterface):
+                 )
+             self.use_eagle = speculative_config.use_eagle()
+             self.use_eagle_block_drop = speculative_config.use_eagle_block_drop()
+-            if self.use_eagle and not self.use_eagle_block_drop:
++            if (
++                speculative_config.needs_eagle_block_drop()
++                and speculative_config.disable_eagle_block_drop
++            ):
+                 logger.warning(
+                     "EAGLE trailing prefix-cache block dropping is disabled. "
+                     "This is experimental and may affect speculative-token "
+@@ -374,6 +408,21 @@ class Scheduler(SchedulerInterface):
+ 
+         self.has_mamba_layers = kv_cache_config.has_mamba_layers
+         self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
++        # The resolved managers can use a larger physical state block than
++        # cache_config retained from the pre-planning model specification.
++        mamba_state_block_sizes = {
++            manager.block_size
++            for manager in self.kv_cache_manager.coordinator.single_type_managers
++            if isinstance(manager.kv_cache_spec, MambaSpec)
++        }
++        if self.has_mamba_layers and self.cache_config.mamba_cache_mode == "align":
++            assert len(mamba_state_block_sizes) == 1, (
++                "Align checkpoint scheduling requires one resolved Mamba state unit"
++            )
++        self.mamba_state_block_size = (
++            next(iter(mamba_state_block_sizes))
++            if len(mamba_state_block_sizes) == 1 else None
++        )
+         self.need_mamba_block_aligned_split = (
+             self.has_mamba_layers and self.cache_config.mamba_cache_mode == "align"
+         )
+@@ -460,13 +509,21 @@ class Scheduler(SchedulerInterface):
+             + num_new_local_computed_tokens
+             + num_external_computed_tokens
+         )
++        boundary = getattr(request, "_shared_branch_boundary", 0)
++        if boundary and (
++            num_external_computed_tokens
++            or request._shared_branch_epoch != getattr(self, "_shared_branch_epoch", 0)
++            or (request.num_computed_tokens == 0 and start >= boundary)
++        ):
++            request._shared_branch_boundary = boundary = 0
+         # Split only during prefill: `request.num_tokens - 1` extends this to
+         # resumed requests replaying their output tokens.
+         prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+         if start >= prefill_end:
+             return num_new_tokens
+ 
+-        block_size = self.cache_config.block_size
++        block_size = self.mamba_state_block_size
++        assert block_size is not None
+         # The last block-aligned position whose state can be cached. With
+         # Eagle, FullAttn prunes the last matching block, so back off one
+         # block to avoid a Mamba cache miss.
+@@ -497,6 +554,8 @@ class Scheduler(SchedulerInterface):
+                 checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
+             )
+         )
++        if boundary:
++            use_internal_checkpoint = False
+         if use_internal_checkpoint:
+             last_cache_position = 0
+         # Invariant: slot p holds the state after exactly (p + 1) * block_size
+@@ -536,6 +595,8 @@ class Scheduler(SchedulerInterface):
+             else block_floored
+         )
+         stops = (
++            next_block_boundary if boundary else 0,
++            boundary,
+             # Same invariant: a chunk starting mid-block stops at the boundary
+             # rather than running past it.
+             next_block_boundary
+@@ -558,6 +619,11 @@ class Scheduler(SchedulerInterface):
+     def _get_local_prefix_cache_hit(
+         self, request: Request
+     ) -> tuple[KVCacheBlocks, int, int, bool]:
++        if self._rtx_short_prefill_burst:
++            from vllm._rtx_spark.recipes.qwen3_8_flash_next.short_prefix import prefill_short_burst
++
++            if prefill_short_burst(self, request):
++                return self.kv_cache_manager.empty_kv_cache_blocks, 0, 0, False
+         connector = self.connector
+         if connector is not None and connector.supports_divergent_local_hybrid_hits:
+             return self.kv_cache_manager.get_computed_blocks_for_connector(request)
+@@ -1489,6 +1555,17 @@ class Scheduler(SchedulerInterface):
+                 len(num_scheduled_tokens)
+             ]
+ 
++        if self._dflash_sampled_costs and len(num_scheduled_tokens) == 1 and num_spec_tokens_to_schedule == 7:
++            from vllm._rtx_spark.recipes.qwen3_8_flash_next.verification_budget import choose_sampled_query
++
++            request = self.requests[next(iter(num_scheduled_tokens))]
++            num_spec_tokens_to_schedule = choose_sampled_query(request, self._dflash_sampled_costs)
++
++        probe_epoch = 0
++        if self._deep_c16 is not None:
++            num_spec_tokens_to_schedule, probe_epoch = self._deep_c16.choose(
++                num_scheduled_tokens, self.requests, num_spec_tokens_to_schedule
++            )
+         scheduled_encoder_input_stats = None
+         if (
+             self.log_stats
+@@ -1518,6 +1595,7 @@ class Scheduler(SchedulerInterface):
+             kv_cache_block_copies=pending_kv_cache_block_copies,
+             kv_connector_block_state=kv_connector_block_state,
+             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
++            rtx_c16_probe_epoch=probe_epoch,
+             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
+         )
+ 
+@@ -2040,6 +2118,7 @@ class Scheduler(SchedulerInterface):
+         kv_connector_output = model_runner_output.kv_connector_output
+         ec_connector_output = model_runner_output.ec_connector_output
+         cudagraph_stats = model_runner_output.cudagraph_stats
++        invalid_drafts_for_metrics = _invalid_drafts_for_metrics(scheduler_output, model_runner_output)
+ 
+         # Every GPU write enqueued by this and earlier steps has completed, so it is
+         # safe to return deferred-free blocks to the pool.
+@@ -2072,6 +2151,8 @@ class Scheduler(SchedulerInterface):
+         # NOTE(woosuk): As len(num_scheduled_tokens) can be up to 1K or more,
+         # the below loop can be a performance bottleneck. We should do our best
+         # to avoid expensive operations inside the loop.
++        deep_observed = [] if (self._deep_c16 is not None and scheduler_output.rtx_c16_probe_epoch
++                               and len(num_scheduled_tokens) == 16) else None
+         stopped_running_reqs: set[Request] = set()
+         stopped_preempted_reqs: set[Request] = set()
+         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
+@@ -2107,6 +2188,7 @@ class Scheduler(SchedulerInterface):
+                 sampled_token_ids[req_index] if sampled_token_ids else []
+             )
+ 
++            third_accepted = None
+             scheduled_spec_token_ids = (
+                 scheduler_output.scheduled_spec_decode_tokens.get(req_id)
+             )
+@@ -2117,6 +2199,16 @@ class Scheduler(SchedulerInterface):
+                 num_sampled = self.num_sampled_tokens_per_step
+                 num_accepted = max(len(generated_token_ids) - num_sampled, 0)
+                 num_rejected = num_draft_tokens - num_accepted
++                if deep_observed is not None and not output_is_stale:
++                    verified = num_draft_tokens - (invalid_drafts_for_metrics or {}).get(req_id, 0)
++                    if verified >= 3 and 0 <= num_accepted <= verified and all(t >= 0 for t in generated_token_ids):
++                        third_accepted = num_accepted >= 3
++                if self._dflash_sampled_costs and not output_is_stale and len(scheduler_output.num_scheduled_tokens) == 1:
++                    budget = getattr(request, "_dflash_sampled_query", None)
++                    widths = model_runner_output.previous_query_widths
++                    if budget is not None and widths is not None:
++                        verified = num_draft_tokens - (invalid_drafts_for_metrics or {}).get(req_id, 0)
++                        budget.observe_query(widths[req_index], verified, num_accepted)
+                 # Rejections roll back num_computed_tokens (and, under async
+                 # scheduling, num_output_placeholders, which covers the spec
+                 # tokens). A stale rejection count predates the preemption
+@@ -2130,7 +2222,7 @@ class Scheduler(SchedulerInterface):
+                     spec_decoding_stats,
+                     num_draft_tokens=num_draft_tokens,
+                     num_accepted_tokens=num_accepted,
+-                    num_invalid_spec_tokens=scheduler_output.num_invalid_spec_tokens,
++                    num_invalid_spec_tokens=invalid_drafts_for_metrics,
+                     request_id=req_id,
+                 )
+                 if request.spec_decode_metrics is not None:
+@@ -2138,10 +2230,8 @@ class Scheduler(SchedulerInterface):
+                     # count, mirroring make_spec_decoding_stats; the accepted
+                     # bucket (j) is unaffected.
+                     adj_draft_tokens = num_draft_tokens
+-                    if scheduler_output.num_invalid_spec_tokens:
+-                        adj_draft_tokens -= (
+-                            scheduler_output.num_invalid_spec_tokens.get(req_id, 0)
+-                        )
++                    if invalid_drafts_for_metrics:
++                        adj_draft_tokens -= invalid_drafts_for_metrics.get(req_id, 0)
+                     request.spec_decode_metrics.observe(
+                         num_draft_tokens=adj_draft_tokens,
+                         num_accepted=num_accepted,
+@@ -2196,6 +2286,9 @@ class Scheduler(SchedulerInterface):
+                 request.resumable = False
+                 stopped = True
+ 
++            if third_accepted is not None and not stopped:
++                deep_observed.append(third_accepted)
++
+             routed_experts = None
+             should_emit_output = bool(
+                 new_token_ids or pooler_output is not None or stopped
+@@ -2290,6 +2383,8 @@ class Scheduler(SchedulerInterface):
+                 assert not prompt_logprobs_tensors
+                 assert prompt_token_id_logprobs is None
+ 
++        if deep_observed is not None:
++            self._deep_c16.observe(scheduler_output.rtx_c16_probe_epoch, num_scheduled_tokens, deep_observed)
+         # Remove the stopped requests from the running and waiting queues.
+         if stopped_running_reqs:
+             self.running = remove_all(self.running, stopped_running_reqs)
+@@ -2767,6 +2862,10 @@ class Scheduler(SchedulerInterface):
+         """Free the request's KV blocks, deferring the return to the block
+         pool when an in-flight GPU step may still write them.
+         """
++        if getattr(request, "_shared_branch_boundary", 0):
++            request._shared_branch_boundary = 0
++        if getattr(request, "_shared_branch_tail_alias", 0):
++            request._shared_branch_tail_alias = 0
+         if self._request_blocks_can_be_freed(request):
+             self.kv_cache_manager.free(request)
+             return
+@@ -2866,6 +2965,11 @@ class Scheduler(SchedulerInterface):
+             self.prev_step_scheduled_req_ids.clear()
+ 
+         reset_successful = self.kv_cache_manager.reset_prefix_cache()
++        if reset_successful and getattr(self, "_shared_branch_history", None) is not None:
++            self._shared_branch_history.recent.clear()
++            if hasattr(self._shared_branch_history, "_closed_chat_recent"):
++                self._shared_branch_history._closed_chat_recent.clear()
++            self._shared_branch_epoch = getattr(self, "_shared_branch_epoch", 0) + 1
+         if reset_running_requests and not reset_successful:
+             raise RuntimeError(
+                 "Failed to reset KV cache even when all the running requests are "
+diff --git a/vllm/v1/outputs.py b/vllm/v1/outputs.py
+index 22169b1fda93861db267ea73be64637a3f5bc17e..3e9892d6034b86c1ab41d7c8b8bf5eb3213cdb92 100644
+--- a/vllm/v1/outputs.py
++++ b/vllm/v1/outputs.py
+@@ -310,6 +310,11 @@ class ModelRunnerOutput:
+     # ``None`` when ``return_sampling_mask`` is off.
+     sampling_masks: SamplingMaskLists | None = None
+ 
++    # Actual speculative rows sent to the target, in req_ids order. A worker
++    # that trims scheduler reservations locally can report these for metrics.
++    verified_draft_widths: list[int] | None = None
++    previous_query_widths: list[int] | None = None
++
+     @staticmethod
+     def with_kv_conn_output_only(
+         kv_connector_output: KVConnectorOutput | None,
+diff --git a/vllm/v1/request.py b/vllm/v1/request.py
+index 4b1b9ecc2eede6347d839ef52683f3d40a306af5..ec92a7ca04b2cecb24205a2a506fe6afb54bcb23 100644
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -246,7 +246,7 @@ class Request:
+         request: EngineCoreRequest,
+         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
+     ) -> "Request":
+-        return cls(
++        result = cls(
+             request_id=request.request_id,
+             client_index=request.client_index,
+             prompt_token_ids=request.prompt_token_ids,
+@@ -268,6 +268,8 @@ class Request:
+             reasoning_parser_kwargs=request.reasoning_parser_kwargs,
+             abort_immediately=request.abort_immediately,
+         )
++        result.rtx_frontend_scope = request.rtx_frontend_scope
++        return result
+ 
+     def append_output_token_ids(
+         self,
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 57cef586f81fd48337bf43a437c392127ecc1a6b..8e1577149b1f8a3d7699c21381d788375805a773 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
++from vllm._rtx_spark import dual_cohort
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """NOTE: Coding style guide for this file:
+ This model runner is shared by all models: text and multimodal, generative
+@@ -18,6 +19,7 @@ instead of embedding feature-specific logic directly.
+ 
+ import functools
+ import gc
++import os
+ import time
+ from collections.abc import Iterable
+ from contextlib import AbstractContextManager
+@@ -190,9 +192,12 @@ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
+ logger = init_logger(__name__)
+ 
+ 
++from vllm._rtx_spark.runtime.depth import get_depth_helper
++
+ class GPUModelRunner(LoRAModelRunnerMixin):
+     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+         self.vllm_config = vllm_config
++        self._mbx_depth = get_depth_helper(vllm_config)
+         self.model_config = vllm_config.model_config
+         self.cache_config = vllm_config.cache_config
+         self.compilation_config = vllm_config.compilation_config
+@@ -289,6 +294,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         )
+ 
+         # Speculative decoding.
++        self._rtx_json_draft = None
+         self.speculator = None
+         self.use_aux_hidden_state_outputs = False
+         if self.speculative_config is not None:
+@@ -296,6 +302,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 self.speculator = init_speculator(
+                     self.vllm_config, self.device, self.req_states
+                 )
++                self._rtx_json_draft = getattr(getattr(self.speculator, "candidate_sampler", None), "json_lex", None)
+ 
+             if self.speculative_config.method in (
+                 "eagle3",
+@@ -306,6 +313,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 # Drafting may require auxiliary hidden states from target model outputs
+                 self.use_aux_hidden_state_outputs = True
+ 
++        self._dflash2_confidence = None
++        options = (vllm_config.additional_config or {}).get("rtx_spark", {})
++        self._deep_dflash = bool(options.get("dflash2_greedy_deep_c16"))
++        self._rtx_gdn_pipeline = None
++        if options.get("gdn_defer_inplace_commit"):
++            from vllm._rtx_spark.kernels.gdn_history import GDNReplayPipeline
++
++            self._rtx_gdn_pipeline = GDNReplayPipeline.install(vllm_config)
++        self._sampled_query_slots = ([None] * self.max_num_reqs
++                                     if options.get("dflash2_sampled_c1_query_cost_us") else None)
++        if options.get("dflash2_confidence_budget"):
++            from vllm._rtx_spark.recipes.qwen3_8_flash_next.confidence_budget import DraftConfidenceBudget
++
++            self._dflash2_confidence = DraftConfidenceBudget(vllm_config)
++        self._rtx_masked_project = None
++        if options.get("target_masked_bf16_head"):
++            from vllm._rtx_spark.recipes.qwen3_8_flash_next.masked_head import try_project
++
++            self._rtx_masked_project = try_project
++
+         # Draft tokens propagation - for spec-dec + struct outputs.
+         self.draft_tokens_handler = DraftTokensHandler(self.device)
+ 
+@@ -415,6 +442,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             if isinstance(self.speculator, DraftModelSpeculator):
+                 with use_workspace_lane(self._draft_workspace_lane):
+                     self.speculator.load_model(self.model)
++                    if dual_cohort.enabled():
++                        dual_cohort.load_native(self)
+                     eplb_models_added = self.eplb.maybe_register_speculator(
+                         self.speculator, self.speculative_config, load_dummy_weights
+                     )
+@@ -521,6 +550,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 device=self.device,
+                 mask_stride=self.decode_query_len,
+                 num_bonus_tokens=self.model_state.num_new_sampled_tokens_per_step,
++                depth_helper=self._mbx_depth,
+             )
+ 
+         if self.is_pooling_model and self.is_last_pp_rank:
+@@ -572,6 +602,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         is_checkpoint_format: bool = True,
+     ) -> None:
+         """Reload weights in place."""
++        if self._rtx_gdn_pipeline is not None:
++            self._rtx_gdn_pipeline.flush()
+         vllm_config = self.vllm_config
+         model = self.get_model()
+         reload_weights(
+@@ -649,6 +681,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             )
+             max_num_blocks_per_group.append(max_num_blocks)
+ 
++        secondary = getattr(self, '_cohort_mtp', None)
++        secondary_names = secondary.draft_attn_layer_names if secondary else set()
+         target_attn_layer_names = None
+         if isinstance(self.speculator, DraftModelSpeculator):
+             # Adaptive verification validates target attention separately.
+@@ -656,10 +690,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 layer_name
+                 for group in self.kv_cache_config.kv_cache_groups
+                 for layer_name in group.layer_names
+-            } - self.speculator.draft_attn_layer_names
++            } - self.speculator.draft_attn_layer_names - secondary_names
+         draft_attn_layer_names = None
+         if isinstance(self.speculator, DraftModelSpeculator):
+-            draft_attn_layer_names = self.speculator.draft_attn_layer_names
++            draft_attn_layer_names = self.speculator.draft_attn_layer_names | secondary_names
+         # Metadata builders select attention kernels that need JIT warmup.
+         with self.jit_warmup_registry.activate():
+             (
+@@ -672,6 +706,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 self.device,
+                 draft_layer_names=draft_attn_layer_names,
+             )
++        if self._rtx_gdn_pipeline is not None:
++            self._rtx_gdn_pipeline.bind(self.attn_groups)
+         additional_attn_cg_support = self.model_state.get_additional_cg_support()
+         attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
+         # The speculator clears the flag at load time when the checkpoint has
+@@ -769,6 +805,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             # After set_attn, so the speculator can size its cudagraph mode
+             # to its own attention support.
+             self.speculator.init_cudagraph_manager(cudagraph_mode)
++        if secondary is not None:
++            secondary.pcp_manager = self.pcp_manager
++            secondary.set_attn(self.model_state, self.kv_cache_config, self.block_tables,
++                               self.input_buffers, self.attn_groups)
++            secondary.init_cudagraph_manager(cudagraph_mode)
+ 
+         # Capture warmup providers that depend on allocated KV-cache strides.
+         with self.jit_warmup_registry.activate():
+@@ -784,7 +825,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 attn_groups=(
+                     g
+                     for groups in self.attn_groups
+-                    + getattr(self.speculator, "attn_groups", [])
++                    + getattr(self.speculator, "attn_groups", []) + getattr(secondary, "attn_groups", [])
+                     for g in groups
+                 ),
+             )
+@@ -940,28 +981,32 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     self.sampler, input_batch.idx_mapping
+                 )
+             with use_workspace_lane(self._draft_workspace_lane):
+-                self.speculator.propose(
+-                    input_batch=input_batch,
+-                    attn_metadata=attn_metadata,
+-                    slot_mappings=slot_mappings_by_layer,
+-                    last_hidden_states=spec_hidden_states,
+-                    aux_hidden_states=aux_hidden_states,
+-                    num_sampled=torch.ones(
+-                        input_batch.num_reqs, dtype=torch.int32, device=self.device
+-                    ),
+-                    num_rejected=torch.zeros(
+-                        input_batch.num_reqs, dtype=torch.int32, device=self.device
+-                    ),
+-                    last_sampled=self.req_states.last_sampled_tokens,
+-                    next_prefill_tokens=self.req_states.next_prefill_tokens,
+-                    temperature=self.sampler.sampling_states.temperature.gpu,
+-                    seeds=self.sampler.sampling_states.seeds.gpu,
+-                    dp_sync_state=dp_sync_state,
+-                    dummy_run=True,
+-                    skip_attn_for_dummy_run=skip_attn,
+-                    mm_inputs=mm_inputs,
+-                    is_profile=is_profile,
+-                )
++                warm_proposers = (self.speculator,)
++                if hasattr(self, '_cohort_mtp'):
++                    warm_proposers = (self._cohort_dflash, self._cohort_mtp)
++                for proposer in warm_proposers:
++                    proposer.propose(
++                        input_batch=input_batch,
++                        attn_metadata=attn_metadata,
++                        slot_mappings=slot_mappings_by_layer,
++                        last_hidden_states=spec_hidden_states,
++                        aux_hidden_states=(None if proposer is getattr(self, "_cohort_mtp", None) else aux_hidden_states),
++                        num_sampled=torch.ones(
++                            input_batch.num_reqs, dtype=torch.int32, device=self.device
++                        ),
++                        num_rejected=torch.zeros(
++                            input_batch.num_reqs, dtype=torch.int32, device=self.device
++                        ),
++                        last_sampled=self.req_states.last_sampled_tokens,
++                        next_prefill_tokens=self.req_states.next_prefill_tokens,
++                        temperature=self.sampler.sampling_states.temperature.gpu,
++                        seeds=self.sampler.sampling_states.seeds.gpu,
++                        dp_sync_state=dp_sync_state,
++                        dummy_run=True,
++                        skip_attn_for_dummy_run=skip_attn,
++                        mm_inputs=mm_inputs,
++                        is_profile=is_profile,
++                    )
+             self.step_timing.drafter_end()
+ 
+         assert hidden_states is not None  # Last PP rank always has hidden_states
+@@ -1104,6 +1149,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     if self.speculator is not None:
+                         with use_workspace_lane(self._draft_workspace_lane):
+                             self.speculator.capture()
++                            if hasattr(self, '_cohort_mtp'):
++                                self._cohort_mtp.capture()
+                     if self.adaptive_verification is not None:
+                         with self.step_timing.collect() as timings:
+                             for batch in self.adaptive_verification.batches_to_profile(
+@@ -1129,15 +1176,25 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             elapsed_time,
+             cuda_graph_size / (1 << 30),
+         )
++        if not profile_only and getattr(self, "_cohort_mtp", None) is not None:
++            from vllm._rtx_spark.qsa_workspace import after_graphs
++            after_graphs(self)
++            dual_cohort.verify_ingress_capture(self)
+         return cuda_graph_size
+ 
+     def _remove_request(self, req_id: str) -> bool:
+         # Call model_state.remove_request *before* req_states.remove_request
+         # so the model_state can still look up the slot index.
++        if self._dflash2_confidence is not None:
++            self._dflash2_confidence.remove(req_id)
+         self.model_state.remove_request(req_id)
+         req_idx = self.req_states.remove_request(req_id)
+         if req_idx is None:
+             return False
++        if self._rtx_json_draft is not None:
++            self._rtx_json_draft.remove(req_idx)
++        if self._sampled_query_slots is not None:
++            self._sampled_query_slots[req_idx] = None
+         if self.pooling_runner is not None:
+             self.pooling_runner.remove_request(req_idx)
+         if self.pp_handler is not None:
+@@ -1190,6 +1247,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+ 
+             prompt_len = new_req_data.prompt_len
+             sampling_params = new_req_data.sampling_params
++            if self._dflash2_confidence is not None:
++                self._dflash2_confidence.add(new_req_data)
+             self.req_states.add_request(
+                 req_id=req_id,
+                 prompt_len=prompt_len,
+@@ -1198,6 +1257,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
+             )
+             req_index = self.req_states.req_id_to_index[req_id]
++            if self._rtx_json_draft is not None:
++                self._rtx_json_draft.add(req_index, new_req_data)
+             if self.adaptive_verification is not None:
+                 self.adaptive_verification.add_request(req_index)
+ 
+@@ -1612,7 +1673,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             logits = logits[:, : self.vocab_size]
+         else:
+             sample_hidden_states = hidden_states[input_batch.logits_indices]
+-            logits = self.model.compute_logits(sample_hidden_states)
++            logits = None
++            if grammar_output is not None and self._rtx_masked_project is not None:
++                logits = self._rtx_masked_project(self, input_batch, grammar_output, sample_hidden_states)
++            if logits is None:
++                logits = self.model.compute_logits(sample_hidden_states)
+ 
+         invalid_drafts = None
+         # A diffusion prefill has no logit rows even when a bitmask row
+@@ -1727,6 +1792,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         valid_dummy_state_slots: bool = False,
+         randomize_inputs: bool = False,
+     ) -> ModelRunnerOutput | IntermediateTensors | None:
++        if self._rtx_gdn_pipeline is not None:
++            self._rtx_gdn_pipeline.begin(scheduler_output, dummy_run)
+         if not dummy_run:
+             # Update the request states.
+             self.update_pp_decode_requests()
+@@ -1735,6 +1802,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.add_requests(scheduler_output)
+             self.update_requests(scheduler_output)
+             self.block_tables.apply_staged_writes()
++            if self._dflash2_confidence is not None:
++                self._dflash2_confidence.trim(scheduler_output)
++            if self._mbx_depth is not None and self._mbx_depth.D.on:  # MBX depth
++                self._mbx_depth.trim(scheduler_output, self)
+             if self.aux_output_connector is not None:
+                 # Register this step before the GPU forward.
+                 self.aux_output_connector.begin_step(
+@@ -1812,6 +1883,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             input_batch = self.prepare_inputs(
+                 scheduler_output, batch_req_state, batch_desc, num_active_loras
+             )
++            if self._rtx_gdn_pipeline is not None:
++                self._rtx_gdn_pipeline.prepare(input_batch)
+             block_tables, slot_mappings = self.prepare_attn(input_batch)
+             # Mamba "align" pre-copy: migrate recurrent state across block
+             # boundaries before the forward. Runs only on real batches, and
+@@ -2061,6 +2134,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             output_intermediate_tensors = model_output
+ 
+         finished_req_ids = scheduler_output.finished_req_ids
++        if self._rtx_gdn_pipeline is not None:
++            self._rtx_gdn_pipeline.after_forward()
+         self.execute_model_state = ExecuteModelState(
+             input_batch=input_batch,
+             attn_metadata=attn_metadata,
+@@ -2102,6 +2177,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         ec_connector_output = self.execute_model_state.ec_connector_output
+         cudagraph_stats = self.execute_model_state.cudagraph_stats
+         num_spec_tokens = self.execute_model_state.num_spec_tokens_to_schedule
++        if self._mbx_depth is not None and self._mbx_depth.D.on:  # MBX depth: the policy's draft depth for this step
++            num_spec_tokens = self._mbx_depth.depth(num_spec_tokens)
+         self.execute_model_state = None
+ 
+         if not self.is_last_pp_rank:
+@@ -2176,6 +2253,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
+             cudagraph_stats=cudagraph_stats,
+         )
++        if (input_batch.num_draft_tokens_per_req is not None and (
++            self._dflash2_confidence is not None or self._deep_dflash or self._sampled_query_slots is not None
++        )):
++            # CPU widths after the worker's proposal trim, in the same row order
++            # as req_ids. Send them with this step before the next async proposal.
++            widths = input_batch.num_draft_tokens_per_req.tolist()
++            if grammar_output is not None and input_batch.num_reqs == 16 and self._deep_dflash:
++                from vllm._rtx_spark.recipes.qwen3_8_flash_next.deep_c16 import verified_widths
++
++                widths = verified_widths(widths, input_batch.req_ids, grammar_output)
++            model_runner_output.verified_draft_widths = widths
++        if self._sampled_query_slots is not None:
++            from vllm._rtx_spark.recipes.qwen3_8_flash_next.dflash_query import previous_query_widths
++
++            model_runner_output.previous_query_widths = previous_query_widths(self._sampled_query_slots, input_batch)
+         pending_aux_output = None
+         if self.aux_output_connector is not None:
+             pending_aux_output = self.aux_output_connector.prepare_output(input_batch)
+@@ -2214,6 +2306,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         # ensuring that `copy_event` is recorded before calling postprocess.
+         # This sequencing may slightly reduce latency as async D2H copy does not
+         # need to wait for the postprocess to finish.
++        if self._rtx_json_draft is not None:
++            self._rtx_json_draft.commit(input_batch.idx_mapping, sampler_output.sampled_token_ids, num_sampled)
+         self.postprocess_sampled(
+             input_batch.idx_mapping,
+             sampler_output.sampled_token_ids,
+@@ -2241,7 +2335,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     attn_metadata,
+                     slot_mappings_by_layer,
+                     spec_hidden_states,
+-                    aux_hidden_states,
++                    None if self.speculator is getattr(self, "_cohort_mtp", None) else aux_hidden_states,
+                     num_sampled,
+                     num_rejected,
+                     self.req_states.last_sampled_tokens,
+@@ -2252,6 +2346,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                     dp_sync_state=dp_sync_state,
+                     mm_inputs=mm_inputs,
+                 )
++            if self._sampled_query_slots is not None:
++                from vllm._rtx_spark.recipes.qwen3_8_flash_next.dflash_query import record_query_width
++
++                record_query_width(self._sampled_query_slots, input_batch, self.speculator._last_physical_query)
++            if self._dflash2_confidence is not None:
++                if num_spec_tokens == 7:
++                    self._dflash2_confidence.record(input_batch, self.speculator.candidate_sampler.scores, num_sampled)
++                else:
++                    self._dflash2_confidence.reset()
+             if num_spec_tokens < self.num_speculative_steps:
+                 draft_tokens[:, num_spec_tokens:] = -1
+             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+@@ -2337,6 +2440,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+     def shutdown(self) -> None:
+         """Release GPU tensors (model weights, KV caches, workspace) so that
+         memory is reclaimable when running in the same process."""
++        if os.name == "nt":
++            from vllm.v1.worker.gpu.windows_lifecycle import shutdown_consumers
++            shutdown_consumers(self, torch)
+         torch.accelerator.synchronize()
+         if self.aux_output_connector is not None:
+             self.aux_output_connector.close()
+@@ -2357,6 +2463,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             del self.model_state
+         # Detach the layer-level KV/state cache tensors before dropping the
+         # models; the model objects can outlive this runner.
++        for attr in ('_cohort_mtp', '_cohort_dflash'):
++            proposer = getattr(self, attr, None)
++            if proposer is not None:
++                clear_layer_kv_caches(proposer.model.modules())
++                delattr(self, attr)
+         speculator = getattr(self, "speculator", None)
+         if speculator is not None:
+             if draft_model := getattr(speculator, "model", None):
+diff --git a/vllm/v1/worker/gpu/sample/states.py b/vllm/v1/worker/gpu/sample/states.py
+index 47cf5de856e873f2c794fc923529d2599bc6d1f2..c529a402f76f8a1fb0fa1c87f363437c4a1ff324 100644
+--- a/vllm/v1/worker/gpu/sample/states.py
++++ b/vllm/v1/worker/gpu/sample/states.py
+@@ -54,7 +54,7 @@ class SamplingStates:
+         seed = sampling_params.seed
+         self.seeds_set[req_idx] = seed is not None
+         if seed is None:
+-            seed = np.random.randint(_NP_INT64_MIN, _NP_INT64_MAX)
++            seed = np.random.randint(_NP_INT64_MIN, _NP_INT64_MAX, dtype=np.int64)
+         self.seeds.np[req_idx] = seed
+ 
+         num_logprobs = sampling_params.logprobs
+diff --git a/vllm/v1/worker/gpu/structured_outputs.py b/vllm/v1/worker/gpu/structured_outputs.py
+index 336bc85861d9fd4680fd912afdd4a32837f03510..2e5076083444d31b8a4c4aa4af3971341b816c29 100644
+--- a/vllm/v1/worker/gpu/structured_outputs.py
++++ b/vllm/v1/worker/gpu/structured_outputs.py
+@@ -9,6 +9,8 @@ from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
+ from vllm.v1.worker.gpu.input_batch import InputBatch
+ 
+ 
++
++
+ def _build_grammar_mapping(
+     req_ids: list[str],
+     grammar_req_ids: list[str],
+@@ -80,7 +82,9 @@ class StructuredOutputsWorker:
+         device: torch.device,
+         mask_stride: int,
+         num_bonus_tokens: int,
++        depth_helper=None,
+     ):
++        self._mbx_depth = depth_helper
+         self.logits_indices = torch.zeros(
+             max_num_logits, dtype=torch.int32, device=device
+         )
+@@ -101,6 +105,8 @@ class StructuredOutputsWorker:
+     ) -> None:
+         if not grammar_req_ids:
+             return
++        if self._mbx_depth is not None and self._mbx_depth.D.on:  # MBX depth: rows of the drafts the trim removed
++            grammar_bitmask = self._mbx_depth.trim_bitmask(grammar_req_ids, grammar_bitmask)
+ 
+         # Asynchronously copy the bitmask to GPU.
+         with torch.cuda.stream(self.copy_stream):
+diff --git a/vllm/v1/worker/gpu/warmup.py b/vllm/v1/worker/gpu/warmup.py
+index b81ddf6d73350d3114c96e4194331952cf15bef2..bcb028ad1b798fabb51aece3769ceb1a8e56bd0f 100644
+--- a/vllm/v1/worker/gpu/warmup.py
++++ b/vllm/v1/worker/gpu/warmup.py
+@@ -219,6 +219,8 @@ def warmup_kernels(
+     model_runner: GPUModelRunner,
+     worker_execute_model: Callable[[SchedulerOutput], Any],
+     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
++    *,
++    serving_shapes: bool = False,
+ ) -> None:
+     """Run scheduler-realistic prefill and decode steps to JIT compile kernels.
+ 
+@@ -237,7 +239,7 @@ def warmup_kernels(
+         assert rejection_sampler is not None
+         rejection_sampler.enable_adaptive_verification = False
+     try:
+-        _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens)
++        _warmup_kernels(model_runner, worker_execute_model, worker_sample_tokens, serving_shapes=serving_shapes)
+     finally:
+         model_runner.adaptive_verification = adaptive_verification
+         if adaptive_sampling:
+@@ -249,6 +251,8 @@ def _warmup_kernels(
+     model_runner: GPUModelRunner,
+     worker_execute_model: Callable[[SchedulerOutput], Any],
+     worker_sample_tokens: Callable[[GrammarOutput | None], Any],
++    *,
++    serving_shapes: bool = False,
+ ) -> None:
+     if model_runner.vllm_config.is_mm_encoder_only:
+         return
+@@ -310,6 +314,27 @@ def _warmup_kernels(
+             max(1, (model_runner.kv_cache_config.num_blocks - 1) // max_blocks_per_req),
+         )
+ 
++    # Five bounded steps never exceed the stock worst-case block reservation.
++    # Change the synthetic scheduler budget only after reserving at the true cap.
++    if serving_shapes:
++        from time import perf_counter
++        from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
++
++        started = perf_counter()
++        config = model_runner.vllm_config.speculative_config
++        if config is None or num_reqs < 8:
++            return
++        if config.uses_dynamic_speculative_decoding():
++            schedule = build_dynamic_sd_schedule_lookup(
++                config.num_speculative_tokens_per_batch_size,
++                vllm_max_batch_size=model_runner.max_num_reqs,
++                vllm_num_speculative_tokens=num_spec_steps,
++            )
++            num_spec_steps = schedule[num_reqs]
++        if num_spec_steps < 1:
++            return
++        decode_query_len = 1 + num_spec_steps
++        logger.info("Preparing post-capture serving warmup, %d lanes, %d draft tokens", num_reqs, num_spec_steps)
+     req_ids = [f"_warmup_{i}_" for i in range(num_reqs)]
+ 
+     # SamplingParams exercising all sampling features.
+@@ -384,7 +409,7 @@ def _warmup_kernels(
+         req_computed = [prompt_len] * num_reqs
+         req_blocks = [list(prefill_block_counts) for _ in range(num_reqs)]
+ 
+-        def _run_decode_step(indices: list[int], spec_flags: list[bool]) -> None:
++        def _run_decode_step(indices: list[int], spec_flags: list[bool], *, variable: bool = False) -> None:
+             """Decode `indices`, spec-decoding the ones flagged in `spec_flags`."""
+             cached_req_data = CachedRequestData.make_empty()
+             cached_req_data.req_ids = [req_ids[i] for i in indices]
+@@ -396,6 +421,8 @@ def _warmup_kernels(
+             step_spec_tokens: dict[str, list[int]] = {}
+             for i, use_spec in zip(indices, spec_flags):
+                 num_tokens = decode_query_len if use_spec else 1
++                if variable and use_spec:
++                    num_tokens = 1 + (i % num_spec_steps) + 1
+                 after = req_computed[i] + num_tokens
+                 deltas = [
+                     block_count(after, spec) - held
+@@ -409,7 +436,7 @@ def _warmup_kernels(
+                 ]
+                 step_num_scheduled_tokens[req_ids[i]] = num_tokens
+                 if use_spec:
+-                    step_spec_tokens[req_ids[i]] = [0] * num_spec_steps
++                    step_spec_tokens[req_ids[i]] = [0] * (num_tokens - 1)
+ 
+             decode_output = SchedulerOutput.make_empty()
+             decode_output.num_spec_tokens_to_schedule = num_spec_steps
+@@ -424,7 +451,7 @@ def _warmup_kernels(
+             worker_sample_tokens(None)
+ 
+             for i, use_spec in zip(indices, spec_flags):
+-                req_computed[i] += decode_query_len if use_spec else 1
++                req_computed[i] += step_num_scheduled_tokens[req_ids[i]]
+ 
+         all_indices = list(range(num_reqs))
+         use_spec_decode = num_spec_steps > 0
+@@ -450,8 +477,15 @@ def _warmup_kernels(
+         elif use_spec_decode:
+             decode_steps.append(([0], [False]))
+ 
+-        for step_indices, step_spec_flags in decode_steps:
+-            _run_decode_step(step_indices, step_spec_flags)
++        if serving_shapes:
++            # Keep requests, block-table order, and the physical length stable for
++            # four steps. This compiles both halves of the deferred FP32 state log.
++            for _ in range(4):
++                _run_decode_step(all_indices, [True] * num_reqs)
++            _run_decode_step(all_indices, [True] * num_reqs, variable=True)
++        else:
++            for step_indices, step_spec_flags in decode_steps:
++                _run_decode_step(step_indices, step_spec_flags)
+ 
+     # Clean up - process finish_req_ids.
+     cleanup_output = SchedulerOutput.make_empty()
+@@ -461,3 +495,5 @@ def _warmup_kernels(
+     if model_runner.kv_block_zeroer is not None:
+         model_runner.kv_block_zeroer.zero_block_ids([0])
+     torch.accelerator.synchronize()
++    if serving_shapes:
++        logger.info("Post-capture serving warmup finished in %.3f s", perf_counter() - started)
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index 04feb5da025a6072f100eaba485baefe74247aaa..590c4034e430ca1929d4dc37df33c147bae99461 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: Apache-2.0
++from vllm._rtx_spark import dual_cohort
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """A GPU worker class."""
+ 
+@@ -113,6 +114,8 @@ from .utils import request_memory
+ 
+ logger = init_logger(__name__)
+ 
++from vllm.v1.worker.windows_memory import memory_boundary, snapshot as memory_snapshot
++
+ 
+ def _num_workspace_lanes(vllm_config: VllmConfig, use_v2_model_runner: bool) -> int:
+     spec_config = vllm_config.speculative_config
+@@ -584,6 +587,7 @@ class Worker(WorkerBase):
+ 
+     # FIXME(youkaichao & ywang96): Use TorchDispatchMode instead of memory pool
+     # to hijack tensor allocation.
++    @memory_boundary("load_model")
+     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+         with (
+             self._maybe_get_memory_pool_context(tag="weights"),
+@@ -834,6 +838,12 @@ class Worker(WorkerBase):
+             )
+         return {(pp_rank, tp_rank): metadata}
+ 
++    def dual_cohort_drained(self):
++        return dual_cohort.on_gpu_drained(self.model_runner)
++
++    def dual_cohort_select(self, owner):
++        return dual_cohort.select_owner(self.model_runner, owner)
++
+     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+         return self.model_runner.get_kv_cache_spec()
+ 
+@@ -961,6 +971,10 @@ class Worker(WorkerBase):
+             with self._get_cudagraph_capture_context():
+                 cuda_graph_memory_bytes = self.model_runner.capture_model()
+ 
++        # Isolated scheduler warmup must run after both drafter graph banks exist.
++        if self.use_v2_model_runner and getattr(self.model_runner, "_rtx_gdn_pipeline", None) is not None:
++            warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens, serving_shapes=True)
++
+         # Compare actual vs estimated CUDA graph memory (if we did profiling)
+         if (
+             hasattr(self, "cudagraph_memory_estimate")
+@@ -1537,6 +1551,13 @@ class Worker(WorkerBase):
+                 "active. Call finish_weight_update first."
+             )
+ 
++        from vllm._rtx_spark.recipes.qwen3_8_flash_next.weight_updates import require_live_update_support
++
++        if is_draft:
++            require_live_update_support(self.get_draft_model(), target=self.get_model())
++        else:
++            require_live_update_support(self.get_model())
++
+         try:
+             if is_draft:
+                 self._set_draft_weight_update_target()
+@@ -1603,6 +1624,10 @@ class Worker(WorkerBase):
+         if not self._weight_update_is_draft:
+             self.model_runner.reset_lora_state()
+ 
++    def windows_memory_snapshot(self, phase: str = "explicit_RPC") -> dict:
++        return memory_snapshot(self, phase)
++
++    @memory_boundary("worker_shutdown")
+     def shutdown(self) -> None:
+         gc.unfreeze()
+ 
+@@ -1654,6 +1679,7 @@ def init_worker_distributed_environment(
+         moe_backend=getattr(vllm_config.kernel_config, "moe_backend", None),
+     )
+     set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)
++    backend = "gloo" if os.name == "nt" else backend
+ 
+     init_method = distributed_init_method or "env://"
+ 

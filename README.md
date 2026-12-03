@@ -10,7 +10,7 @@
 
 | Model | Precision | Default recipe |
 |---|---|---|
-| [Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | NVFP4 / MXFP8 | [FAST MTP, 96 GB](configs/qwen3.8-flash-next/gpu-96gb-draft-kv-bf16.yaml) |
+| [Qwen3.8-Flash-Next-FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | NVFP4 / MXFP8 | [DFlash2 + MTP, 96 GB](configs/qwen3.8-flash-next/gpu-96gb-dflash2-mtp.yaml) |
 | [Gemma 4 12B IT FP8 Dynamic](https://huggingface.co/RedHatAI/gemma-4-12B-it-FP8-Dynamic) | FP8, text only | [8 GB BF16 KV](configs/gemma4-12b-fp8/text.yaml) |
 
 ## Install
@@ -43,18 +43,15 @@ OpenAI-compatible API: `http://127.0.0.1:8000/v1`.
 ### Qwen3.8-Flash-Next-FP4-Local profiles
 
 ```powershell
-.\.venv\Scripts\vllm.exe serve C:\models\Qwen3.8-Flash-Next-FP4-Local --config configs\qwen3.8-flash-next\gpu-96gb-draft-kv-bf16.yaml --monitor
+.\.venv\Scripts\vllm.exe serve C:\models\Qwen3.8-Flash-Next-FP4-Local --config configs\qwen3.8-flash-next\gpu-96gb-dflash2-mtp.yaml --monitor
 ```
 
-The first start prepares the PLE cache and can take several minutes. Target KV is FP8; select the MTP draft KV precision below.
+The first start prepares the PLE cache and can take several minutes.
 
-| Estimated GPU use | KV budget | BF16 draft KV | FP8 draft KV |
-|---|---:|---|---|
-| 90 GB | 12 GB | [Config](configs/qwen3.8-flash-next/gpu-90gb-draft-kv-bf16.yaml) | [Config](configs/qwen3.8-flash-next/gpu-90gb-draft-kv-fp8.yaml) |
-| 96 GB | 18 GB | [Default](configs/qwen3.8-flash-next/gpu-96gb-draft-kv-bf16.yaml) | [Config](configs/qwen3.8-flash-next/gpu-96gb-draft-kv-fp8.yaml) |
-| 108 GB | 27 GB | [Config](configs/qwen3.8-flash-next/gpu-108gb-draft-kv-bf16.yaml) | [Config](configs/qwen3.8-flash-next/gpu-108gb-draft-kv-fp8.yaml) |
-
-The 108 GB profiles may use shared memory. [DFlash2](configs/qwen3.8-flash-next/gpu-96gb-dflash2.yaml) is experimental; FAST MTP is the default.
+| 96 GB preset | Context | Slots | KV budget |
+|---|---:|---:|---:|
+| [DFlash2 + MTP (default)](configs/qwen3.8-flash-next/gpu-96gb-dflash2-mtp.yaml) | 262,144 | 16 | 13.52 GB |
+| [FAST MTP](configs/qwen3.8-flash-next/gpu-96gb-fast-mtp.yaml) | 409,600 | 16 | 18 GB |
 
 ### Gemma 4 12B IT FP8 Dynamic profiles
 
@@ -75,23 +72,51 @@ With `--monitor`, open `http://127.0.0.1:8000/monitor/`. The Windows tray icon r
 
 ## Benchmarks
 
-### NVIDIA reference
+### Qwen3.8-Flash-Next-FP4-Local
 
-| Model | Benchmark | This project, NVFP4 | NVIDIA llama.cpp, IQ4_XS |
-|---|---|---:|---:|
-| Qwen3.8-Flash-Next-FP4-Local | AA-AgentPerf-local, full replay | 727.72 s | 1,118.16 s |
-| Qwen3.8-Flash-Next-FP4-Local | SPEED-Bench coding, 80 conversations | 70.44 tok/s | 35.37 tok/s |
+#### vs. NVIDIA's llama.cpp recipe
 
-NVIDIA figures come from its [Windows recipe](https://nvidia.github.io/local-ai-inference-recipes/hardware/rtx-spark/index.html?model=qwen%2Fqwen3.8-flash-next&os=windows&backend=llama-cpp&memory=78&precision=iq4-xs&variant=vision-mtp&memoryConfig=128). Quantization and benchmark clients differ.
+| Source | Profile | Benchmark | Result |
+|---|---|---|---:|
+| This project | DFlash2 + MTP (0.2.1) | AA-AgentPerf-local, full replay | **704.50 s** |
+| This project | DFlash2 + MTP (0.2.1) | SPEED-Bench coding, 80 conversations | 63.60 tok/s |
+| This project | FAST MTP (0.2.1) | AA-AgentPerf-local, full replay | 720.81 s |
+| This project | FAST MTP (0.2.1) | SPEED-Bench coding, 80 conversations | 53.53 tok/s |
+| This project | FAST MTP (0.2.0) | AA-AgentPerf-local, full replay | 727.72 s |
+| This project | FAST MTP (0.2.0) | SPEED-Bench coding, 80 conversations | **70.44 tok/s** |
+| TensorFold 1.3.7 | MTP, BF16 KV[^tensorfold-profile] | AA-AgentPerf-local, full replay | 1,225.13 s |
+| TensorFold 1.3.7 | MTP, BF16 KV[^tensorfold-profile] | SPEED-Bench coding, 80 conversations | 54.70 tok/s |
+| NVIDIA[^nvidia-recipe] | llama.cpp (IQ4_XS) | AA-AgentPerf-local, full replay | 1,029.10 s |
+| NVIDIA[^nvidia-recipe] | llama.cpp (IQ4_XS) | SPEED-Bench coding, 80 conversations | 36.58 tok/s |
+
+[^tensorfold-profile]: NVFP4 / MXFP8 weights, 98,304-token context, five slots.
+
+[^nvidia-recipe]: NVIDIA uses IQ4_XS. The local vLLM results use NVFP4 and different benchmark clients. [NVIDIA Windows recipe](https://github.com/NVIDIA/local-ai-inference-recipes/blob/bb515086841e7a81e7d51925561338e7dee35023/models/qwen/qwen3.8-flash-next/rtx-spark/windows/llama-cpp/78gb/iq4-xs/vision-mtp/performance.yaml)
+
+#### vs. the community TensorFold port (sparkDash)
+
+Decode tok/s at one and five concurrent streams. Five-stream results are aggregate. P14 figures are medians of three runs. [Benchmark protocol](benchmarks/README.md#sparkdash)
+
+| Source | Profile | Device | Code ×1 (tok/s) | Prose ×1 (tok/s) | Code ×5 (tok/s) | Prose ×5 (tok/s) |
+|---|---|---|---:|---:|---:|---:|
+| This project | DFlash2 + MTP (0.2.1) | ProArt P14 | **115.78** | **74.41** | **261.45** | **180.59** |
+| TensorFold 1.2.7-win1 | MTP, FP8 KV | ProArt P14 | 95.61 | 65.07 | 196.79 | 154.82 |
+| TensorFold 1.2.7-win1 | MTP, FP8 KV | ProArt GR1X[^community-gr1x] | 98.6 | 68.2 | 211.1 | 162.9 |
+
+[^community-gr1x]: GR1X results from the port author. [Forum post](https://forums.developer.nvidia.com/t/99-tok-s-native-windows-arm64-inference-on-rtx-spark-qwen3-8-flash-next-fp4-recipe-one-click-release/389832) · [Results by concurrency](https://github.com/edisonchan/Qwen3.8-Flash-Next-Single-DGX-Spark-TensorFold-RTX-Spark/blob/2026.11.22-1805/README.en.md#b-performance-sparkdash-this-machine-windows-11-arm64)
 
 ### Workload throughput
 
 | Model | Concurrency | Mixed tok/s | Code tok/s | JSON schema tok/s | Prose tok/s |
 |---|---:|---:|---:|---:|---:|
-| Qwen3.8-Flash-Next-FP4-Local | 1 | 65.75 | 62.58 | 47.70 | 43.95 |
-| Qwen3.8-Flash-Next-FP4-Local | 16 | 233.63 | 301.45 | 247.30 | 226.63 |
-| Gemma 4 12B IT FP8 Dynamic | 1 | 17.58 | 17.38 | 17.43 | 17.38 |
-| Gemma 4 12B IT FP8 Dynamic | 16 | 244.50 | 244.90 | 245.30 | 245.30 |
+| Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (0.2.1) | 1 | 79.08 | 66.70 | 48.84 | 43.29 |
+| Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (0.2.1) | 16 | 239.26 | 313.24 | 256.73 | 233.44 |
+| Qwen3.8-Flash-Next-FP4-Local, FAST MTP (0.2.1) | 1 | 60.58 | 55.63 | 47.45 | 41.93 |
+| Qwen3.8-Flash-Next-FP4-Local, FAST MTP (0.2.1) | 16 | 231.30 | 292.80 | 247.15 | 221.88 |
+| Qwen3.8-Flash-Next, TensorFold 1.3.7 | 1 | 70.38 | 63.83 | 48.60 | 39.70 |
+| Qwen3.8-Flash-Next, TensorFold 1.3.7 | 16 | 173.55 | 215.15 | 171.05 | 156.28 |
+| Gemma 4 12B IT FP8 Dynamic | 1 | 17.00 | 16.85 | 16.95 | 16.90 |
+| Gemma 4 12B IT FP8 Dynamic | 16 | 237.70 | 237.70 | 232.13 | 238.50 |
 
 [See prompts, settings and runner](benchmarks/README.md).
 
@@ -104,6 +129,6 @@ python -m pip install --only-binary=:all: -r requirements\runtime.txt -r require
 .\scripts\build-vllm.ps1 -Python python
 ```
 
-The project targets vLLM 0.32.0. Source and build requirements are pinned in [manifest.json](patches/vllm/manifest.json); prebuilt native assets are included. See [source preparation](scripts/README.md) for source archives and patches.
+The project targets vLLM 0.32.0. Source and build requirements are pinned in [manifest.json](patches/vllm/manifest.json) (bundled as `manifest.json` in the installation ZIP); prebuilt native assets are included. See [source preparation](scripts/README.md) for source archives and patches.
 
 [Configuration](configs/README.md) · [Tests](tests/README.md) · [Source revisions](sources.lock.json) · [Third-party notices](THIRD_PARTY_NOTICES.md)

@@ -88,11 +88,13 @@ def _model_integration(arguments, options, *, prepared=None):
 
 def prepare_engine_args(args):
     """Called before ModelConfig is created, while original hook envs are mutable."""
+    from . import qwen_dual_cache
     from .vllm import get_adapter
 
     adapter = get_adapter()
     options = _rtx_spark_options(args)
     name, integration = _model_integration(args, options)
+    dual_cache = False
     args._rtx_spark_config_sources = {"recipe": "config" if "model" in options else "automatic"}
     if integration is None:
         from ..optimizations.compilation import restore_compilation_environment
@@ -116,6 +118,8 @@ def prepare_engine_args(args):
         register()
         integration.prepare(args, resolved)
         apply_options(args, resolved, integration.options)
+        dual_cache = name == "qwen3.8-flash-next" and resolved.get("dual_draft_cache", False)
+    qwen_dual_cache.configure(dual_cache)
     adapter.remember_recipe(args, name)
     _logging.getLogger("vllm.rtx_spark").info(
         "RTX Spark recipe=%s (source=%s); options=%s; gdn_prefill_backend=%s; kernel_config=%s",

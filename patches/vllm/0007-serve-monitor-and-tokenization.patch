@@ -1,0 +1,443 @@
+diff --git a/vllm/entrypoints/cli/launch.py b/vllm/entrypoints/cli/launch.py
+index bde58aabf574915040c7cb7c2ece2340035cf305..6a2f5071c5347b7fb1c9b70bc7260feb3869c161 100644
+--- a/vllm/entrypoints/cli/launch.py
++++ b/vllm/entrypoints/cli/launch.py
+@@ -4,7 +4,16 @@
+ import argparse
+ import inspect
+ 
+-import uvloop
++import os
++
++if os.name == "nt":
++    import winloop as uvloop_impl
++    # Windows does not support fork
++    os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
++    # Disable libuv on Windows by default
++    os.environ["USE_LIBUV"] = os.environ.get("USE_LIBUV", "0")
++else:
++    import uvloop as uvloop_impl
+ 
+ from vllm.entrypoints.cli.types import CLISubcommand
+ from vllm.entrypoints.launchers.cli_args import (
+@@ -61,7 +70,7 @@ class RenderSubcommand(LaunchSubcommandBase):
+ 
+     @staticmethod
+     def cmd(args: argparse.Namespace) -> None:
+-        uvloop.run(run_launch_fastapi(args))
++        uvloop_impl.run(run_launch_fastapi(args))
+ 
+ 
+ class LaunchSubcommand(CLISubcommand):
+diff --git a/vllm/entrypoints/cli/openai.py b/vllm/entrypoints/cli/openai.py
+index b4e28683852409ef8eee2e1140698c50841354ac..5bf332b2fea220f68dbe61d7127df243a9b1740e 100644
+--- a/vllm/entrypoints/cli/openai.py
++++ b/vllm/entrypoints/cli/openai.py
+@@ -24,7 +24,10 @@ def _register_signal_handlers():
+         sys.exit(0)
+ 
+     signal.signal(signal.SIGINT, signal_handler)
+-    signal.signal(signal.SIGTSTP, signal_handler)
++    if sys.platform == "win32":
++        signal.signal(signal.SIGTERM, signal_handler)
++    else:
++        signal.signal(signal.SIGTSTP, signal_handler)
+ 
+ 
+ def _interactive_cli(args: argparse.Namespace) -> tuple[str, OpenAI]:
+diff --git a/vllm/entrypoints/cli/serve.py b/vllm/entrypoints/cli/serve.py
+index 94e6545c08994815a968f2a5b8d4daf84ebdee91..4fee188129c49135035f77b2054920f140600a96 100644
+--- a/vllm/entrypoints/cli/serve.py
++++ b/vllm/entrypoints/cli/serve.py
+@@ -2,10 +2,19 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import argparse
++import os
+ import signal
+ import time
+ 
+-import uvloop
++if os.name == "nt":
++    import winloop as uvloop_impl
++    # Windows does not support fork
++    os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
++
++    # Disable libuv on Windows by default
++    os.environ["USE_LIBUV"] = os.environ.get("USE_LIBUV", "0")
++else:
++    import uvloop as uvloop_impl
+ 
+ import vllm
+ import vllm.envs as envs
+@@ -59,7 +68,7 @@ class ServeSubcommand(CLISubcommand):
+         if getattr(args, "grpc", False):
+             from vllm.entrypoints.launchers.grpc_server import serve_grpc
+ 
+-            uvloop.run(serve_grpc(args))
++            uvloop_impl.run(serve_grpc(args))
+             return
+ 
+         rust_frontend_path = (
+@@ -153,7 +162,7 @@ class ServeSubcommand(CLISubcommand):
+         else:
+             # Single API server (this process).
+             args.api_server_count = None
+-            uvloop.run(run_server(args))
++            uvloop_impl.run(run_server(args))
+ 
+     def validate(self, args: argparse.Namespace) -> None:
+         validate_parsed_serve_args(args)
+diff --git a/vllm/entrypoints/launchers/api_server/entry.py b/vllm/entrypoints/launchers/api_server/entry.py
+index e5ba536e1128d1950ea84f5e3635a3ec5bc0cdb2..a55b8a2e5a102afe9b24ba1c22192f258e9ab86c 100644
+--- a/vllm/entrypoints/launchers/api_server/entry.py
++++ b/vllm/entrypoints/launchers/api_server/entry.py
+@@ -137,6 +137,11 @@ async def build_and_serve(
+     app = build_app(args, supported_tasks, model_config)
+     await init_app_state(engine_client, app.state, args, supported_tasks)
+ 
++    if getattr(args, "monitor", False):
++        from vllm._rtx_spark.runtime.monitor import install
++
++        install(app, args, engine_client)
++
+     logger.info("Starting vLLM server on %s", listen_address)
+ 
+     return await serve_http(
+@@ -181,33 +186,40 @@ async def run_server_worker(
+     listen_address, sock, args, client_config=None, **uvicorn_kwargs
+ ) -> None:
+     """Run a single API server worker."""
+-    if args.tool_parser_plugin and len(args.tool_parser_plugin) > 3:
+-        ToolParserManager.import_tool_parser(args.tool_parser_plugin)
+-
+-    if args.reasoning_parser_plugin and len(args.reasoning_parser_plugin) > 3:
+-        ReasoningParserManager.import_reasoning_parser(args.reasoning_parser_plugin)
+-
+-    peer_loads = None
+-    if client_config and "api_server_loads" in client_config:
+-        loads = client_config.pop("api_server_loads")
+-        peer_loads = (loads, client_config["client_index"])
+-
+-    async with build_async_engine_client(
+-        args,
+-        client_config=client_config,
+-    ) as engine_client:
+-        shutdown_task = await build_and_serve(
+-            engine_client, listen_address, sock, args, peer_loads, **uvicorn_kwargs
+-        )
+-    # NB: Await server shutdown only after the backend context is exited
+     try:
++        if args.tool_parser_plugin and len(args.tool_parser_plugin) > 3:
++            ToolParserManager.import_tool_parser(args.tool_parser_plugin)
++
++        if args.reasoning_parser_plugin and len(args.reasoning_parser_plugin) > 3:
++            ReasoningParserManager.import_reasoning_parser(args.reasoning_parser_plugin)
++
++        peer_loads = None
++        if client_config and "api_server_loads" in client_config:
++            loads = client_config.pop("api_server_loads")
++            peer_loads = (loads, client_config["client_index"])
++
++        async with build_async_engine_client(
++            args,
++            client_config=client_config,
++        ) as engine_client:
++            shutdown_task = await build_and_serve(
++                engine_client, listen_address, sock, args, peer_loads, **uvicorn_kwargs
++            )
++        # NB: Await server shutdown only after the backend context is exited
+         await shutdown_task
+     finally:
+         sock.close()
+ 
+ 
+ def main():
+-    import uvloop
++    if os.name == "nt":
++        import winloop as uvloop_impl
++        # Windows does not support fork
++        os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
++        # Disable libuv on Windows by default
++        os.environ["USE_LIBUV"] = os.environ.get("USE_LIBUV", "0")
++    else:
++        import uvloop as uvloop_impl
+ 
+     from vllm.entrypoints.serve.utils.api_utils import cli_env_setup
+     from vllm.utils.argparse_utils import FlexibleArgumentParser
+@@ -229,7 +241,7 @@ def main():
+     configure_logging_from_args(args)
+     validate_parsed_serve_args(args)
+ 
+-    uvloop.run(run_server(args))
++    uvloop_impl.run(run_server(args))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/vllm/entrypoints/launchers/app.py b/vllm/entrypoints/launchers/app.py
+index 59c4fc37a07a1d75aeb8dd21c815c823d0c76f57..2f451c5e85af17cf928afd643e065e92ddfdf8f8 100644
+--- a/vllm/entrypoints/launchers/app.py
++++ b/vllm/entrypoints/launchers/app.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from vllm._rtx_spark import frontend_routing_hint
+ import warnings
+ from argparse import Namespace
+ 
+@@ -52,5 +53,6 @@ def build_app(
+ 
+     init_exception_handler(app)
+     init_entrypoints_middleware(args, app, supported_tasks)
++    app.add_middleware(frontend_routing_hint.Frontend)
+     app = sagemaker_standards_bootstrap(app)
+     return app
+diff --git a/vllm/entrypoints/launchers/cli_args.py b/vllm/entrypoints/launchers/cli_args.py
+index e2c2625e946257a5a7d24aa072da0d23d296e503..3c9407b2e568c486334ba647646d2c6f3a883d82 100644
+--- a/vllm/entrypoints/launchers/cli_args.py
++++ b/vllm/entrypoints/launchers/cli_args.py
+@@ -464,7 +464,9 @@ def make_arg_parser(parser: FlexibleArgumentParser) -> FlexibleArgumentParser:
+     parser = FrontendArgs.add_cli_args(parser)
+     parser = AsyncEngineArgs.add_cli_args(parser)
+ 
+-    return parser
++    from vllm._rtx_spark.runtime.monitor import add_cli_args
++
++    return add_cli_args(parser)
+ 
+ 
+ def validate_grpc_port_arg(args: argparse.Namespace) -> None:
+@@ -519,6 +521,10 @@ def validate_parsed_serve_args(args: argparse.Namespace):
+ 
+     validate_grpc_port_arg(args)
+ 
++    from vllm._rtx_spark.runtime.monitor import validate_args as validate_monitor_args
++
++    validate_monitor_args(args)
++
+     # Enable auto tool needs a tool call parser to be valid
+     if args.enable_auto_tool_choice and not args.tool_call_parser:
+         raise TypeError("Error: --enable-auto-tool-choice requires --tool-call-parser")
+diff --git a/vllm/entrypoints/launchers/dp_supervisor.py b/vllm/entrypoints/launchers/dp_supervisor.py
+index f2a84c4d9dfd36d36afd634f5423c62c4b4510a8..a10841a8c698b8a468a09cbd13eb52bf088de353 100644
+--- a/vllm/entrypoints/launchers/dp_supervisor.py
++++ b/vllm/entrypoints/launchers/dp_supervisor.py
+@@ -19,7 +19,16 @@ from multiprocessing.process import BaseProcess
+ import aiohttp
+ import psutil
+ import uvicorn
+-import uvloop
++
++if os.name == "nt":
++    import winloop as uvloop_impl
++    # Windows does not support fork
++    os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
++    # Disable libuv on Windows by default
++    os.environ["USE_LIBUV"] = os.environ.get("USE_LIBUV", "0")
++else:
++    import uvloop as uvloop_impl
++
+ from fastapi import FastAPI, Response
+ 
+ import vllm.envs as envs
+@@ -240,7 +249,7 @@ def _build_dp_supervisor_app(supervisor: DPSupervisor) -> FastAPI:
+ def _run_python_vllm_dp_server(child_args: argparse.Namespace) -> None:
+     from vllm.entrypoints.launchers.api_server.entry import run_server
+ 
+-    uvloop.run(run_server(child_args))
++    uvloop_impl.run(run_server(child_args))
+ 
+ 
+ def _run_rust_vllm_dp_server(child_args: argparse.Namespace) -> None:
+@@ -561,4 +570,4 @@ class DPSupervisor:
+ 
+ def run_dp_supervisor(args: argparse.Namespace) -> None:
+     configure_logging_from_args(args)
+-    uvloop.run(DPSupervisor(args).run())
++    uvloop_impl.run(DPSupervisor(args).run())
+diff --git a/vllm/entrypoints/launchers/grpc_server.py b/vllm/entrypoints/launchers/grpc_server.py
+index 2f3808526a05e9d10410945055533211923aad84..60a69745d2ae8cf75c86d7e9565ca280fcd6c16b 100644
+--- a/vllm/entrypoints/launchers/grpc_server.py
++++ b/vllm/entrypoints/launchers/grpc_server.py
+@@ -39,7 +39,15 @@ except ImportError as e:
+         "version mismatch — see the chained exception above for details."
+     ) from e
+ 
+-import uvloop
++if sys.platform == "win32":
++    import winloop as uvloop_impl
++    import os
++    # Windows does not support fork
++    os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
++    # Disable libuv on Windows by default
++    os.environ["USE_LIBUV"] = os.environ.get("USE_LIBUV", "0")
++else:
++    import uvloop as uvloop_impl
+ 
+ from vllm import envs
+ from vllm.engine.arg_utils import AsyncEngineArgs
+@@ -199,7 +207,7 @@ def main():
+ 
+     # Run server
+     try:
+-        uvloop.run(serve_grpc(args))
++        uvloop_impl.run(serve_grpc(args))
+     except Exception as e:
+         logger.exception("Server failed: %s", e)
+         sys.exit(1)
+diff --git a/vllm/entrypoints/launchers/launcher.py b/vllm/entrypoints/launchers/launcher.py
+index 44161439b6909fa7954c2b6cd34d9bfd7495ab5a..797a01617a8779b12152a0033ada0057daae963c 100644
+--- a/vllm/entrypoints/launchers/launcher.py
++++ b/vllm/entrypoints/launchers/launcher.py
+@@ -254,6 +254,10 @@ async def serve_http(
+         logger.info_once("[shutdown] API server: shutdown triggered")
+         shutdown_event.set()
+ 
++    monitor = getattr(app.state, "rtx_spark_monitor", None)
++    if monitor is not None:
++        monitor.shutdown = signal_handler
++
+     async def dummy_shutdown() -> None:
+         pass
+ 
+diff --git a/vllm/renderers/hf.py b/vllm/renderers/hf.py
+index ec5b2d96ff7faa1e40ffc7909d5c733348413d25..b355fd0c479c44f03e271eef542cfb7013735802 100644
+--- a/vllm/renderers/hf.py
++++ b/vllm/renderers/hf.py
+@@ -970,6 +970,11 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
+             maybe_make_thread_pool(
+                 self.tokenizer, config.model_config.renderer_num_workers + 1
+             )
++            options = (getattr(config, "additional_config", None) or {}).get("rtx_spark", {})
++            if (options.get("model") == "qwen3.8-flash-next"
++                    and options.get("parallel_chat_tokenization", False)
++                    and not config.model_config.enable_prompt_embeds):
++                self.tokenizer._rtx_parallel_chat_directory = config.model_config.tokenizer
+ 
+     def _replace_executor(self) -> None:
+         """Replace the inner render pool after a stuck worker.
+diff --git a/vllm/renderers/online_renderer.py b/vllm/renderers/online_renderer.py
+index b4e3fc6c46666bd012e39302f6ea328f2aa641b1..7fde1a2b168bdd1e71b8cddb3a0e8f7c869d8624 100644
+--- a/vllm/renderers/online_renderer.py
++++ b/vllm/renderers/online_renderer.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++from vllm._rtx_spark import frontend_routing_hint
+ import time
+ from collections.abc import Sequence
+ from dataclasses import dataclass
+@@ -238,6 +239,7 @@ class OnlineRenderer:
+         validation and ``adjust_request`` still run and the output is
+         detokenized (text-out).
+         """
++        frontend_routing_hint.enter_renderer(request)
+         tokenizer = self.renderer.tokenizer
+ 
+         tool_parser = self.parser.tool_parser_cls if self.parser is not None else None
+@@ -596,6 +598,7 @@ class OnlineRenderer:
+         Called directly by render_completion_request and delegated to by
+         OpenAIServingCompletion.render_completion_request after its engine-aware checks.
+         """
++        frontend_routing_hint.enter_renderer(request)
+         prompt_input = request.prompt
+         if request.suffix is not None:
+             if request.echo:
+diff --git a/vllm/tokenizers/hf.py b/vllm/tokenizers/hf.py
+index a2e5e3a085bd919f75699d0d0456f56e1a3deab1..f3d6873e551587a7f31049e78f389173d48f7ad4 100644
+--- a/vllm/tokenizers/hf.py
++++ b/vllm/tokenizers/hf.py
+@@ -58,6 +58,12 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
+     class TokenizerPool(tokenizer.__class__, ThreadSafeHFTokenizerMixin):  # type: ignore
+         def apply_chat_template(self, *args, **kwargs):
+             with _borrow_from_pool() as tok:
++                directory = getattr(self, "_rtx_parallel_chat_directory", None)
++                if directory and not args:
++                    from vllm._rtx_spark.recipes.qwen3_8_flash_next.parallel_chat import parallel_chat_ids
++
++                    if (ids := parallel_chat_ids(tok, directory, kwargs)) is not None:
++                        return ids
+                 return tok.apply_chat_template(*args, **kwargs)
+ 
+         def batch_decode(self, *args, **kwargs):
+diff --git a/vllm/utils/argparse_utils.py b/vllm/utils/argparse_utils.py
+index 9ad03453fd204e633d442fa048475cdd8e9d42fd..545e25b7aa3aa335315344127dbd5435154b2beb 100644
+--- a/vllm/utils/argparse_utils.py
++++ b/vllm/utils/argparse_utils.py
+@@ -331,7 +331,11 @@ class FlexibleArgumentParser(ArgumentParser):
+                     "using `vllm serve`. i.e. `vllm serve <model> --<arg> <value>`."
+                 )
+ 
++        _rtx_spark_config_file = None
+         if "--config" in args:
++            _config_index = args.index("--config")
++            if _config_index + 1 < len(args):
++                _rtx_spark_config_file = args[_config_index + 1]
+             args = self._pull_args_from_config(args)
+ 
+         def repl(match: re.Match) -> str:
+@@ -462,7 +466,10 @@ class FlexibleArgumentParser(ArgumentParser):
+             processed_args.append(dict_arg)
+             processed_args.append(json.dumps(dict_value))
+ 
+-        return super().parse_args(processed_args, namespace)
++        parsed = super().parse_args(processed_args, namespace)
++        if getattr(parsed, "monitor", False):
++            parsed._rtx_spark_config_file = _rtx_spark_config_file
++        return parsed
+ 
+     def check_port(self, value):
+         try:
+@@ -521,7 +528,20 @@ class FlexibleArgumentParser(ArgumentParser):
+ 
+         file_path = args[index + 1]
+ 
+-        config_args = self.load_config_file(file_path)
++        # Config flattening runs on the main CLI parser, while BooleanOptionalAction
++        # flags such as --no-enable-prefix-caching belong to the selected command.
++        # Follow only the leading selected subcommand path; never borrow flags
++        # from an unrelated sibling parser or inspect global sys.argv here.
++        option_parser = self
++        for token in args[:index]:
++            subcommands = next(
++                (action for action in option_parser._actions
++                 if isinstance(action, argparse._SubParsersAction)), None
++            )
++            if subcommands is None or token not in subcommands.choices:
++                break
++            option_parser = subcommands.choices[token]
++        config_args = self.load_config_file(file_path, option_parser=option_parser)
+ 
+         # 0th index might be the sub command {serve,chat,complete,...}
+         # optionally followed by model_tag (serve or snapshot create)
+@@ -566,7 +586,9 @@ class FlexibleArgumentParser(ArgumentParser):
+ 
+         return args
+ 
+-    def load_config_file(self, file_path: str) -> list[str]:
++    def load_config_file(
++        self, file_path: str, *, option_parser: ArgumentParser | None = None
++    ) -> list[str]:
+         """Loads a yaml file and returns the key value pairs as a
+         flattened list with argparse like pattern.
+ 
+@@ -613,11 +635,18 @@ class FlexibleArgumentParser(ArgumentParser):
+             )
+             raise ex
+ 
++        option_actions = (option_parser or self)._option_string_actions
+         for key, value in config.items():
+             if isinstance(value, bool):
++                option_key = key.replace("_", "-")
+                 if value:
+                     processed_args.append("--" + key)
+-                elif (no_key := f"--no-{key}") in self._option_string_actions:
++                elif (no_key := f"--no-{option_key}") in option_actions:
++                    processed_args.append(no_key)
++                elif f"--{option_key}" not in option_actions:
++                    # Unknown false settings must reach argparse's normal error
++                    # path instead of disappearing. Known store_true False keeps
++                    # its existing omission behavior when no negative flag exists.
+                     processed_args.append(no_key)
+             elif isinstance(value, list):
+                 if value:

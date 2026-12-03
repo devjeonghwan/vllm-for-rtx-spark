@@ -79,6 +79,7 @@ function global:Invoke-FixturePython([string]$Executable) {
             if ($scenario.legacy) { 'True' } else { 'False' }
             return
         }
+        if ($code.Contains('PROJECT_VERSION')) { '1.2.3'; return }
         throw "Unexpected Python code: $code"
     }
     if ($arguments[0] -eq '-m' -and $arguments[1] -eq 'venv') {
@@ -169,6 +170,8 @@ class InstallerTests(unittest.TestCase):
             constraints.write_text("fixture==1\n", encoding="utf-8")
             (root / "requirements/runtime-vendor.txt").write_text("torch==2.14.0+cu134\n", encoding="utf-8")
             manifest = {
+                "vllm": {"version": "0.32.0"},
+                "build": {"python_tag": "cp313", "abi_tag": "cp313", "platform_tag": "win_arm64"},
                 "platform": {"os": "windows", "cpu": "arm64", "python": "3.13"},
                 "requirements": {
                     "constraints": "requirements/constraints.txt",
@@ -177,8 +180,12 @@ class InstallerTests(unittest.TestCase):
             }
             manifest_json = json.dumps(manifest)
             (root / "manifest.json").write_text(manifest_json, encoding="utf-8")
-            wheel = root / "wheels/vllm-fixture-cp313-cp313-win_arm64.whl"
-            wheel.parent.mkdir()
+            source_checkout = options.pop("source_checkout", False)
+            wheel_folder = options.pop("wheel_folder", "dist/1.2.3" if source_checkout else "wheels")
+            wheel_name = ("vllm-0.32.0+rtx_spark.1.2.3-cp313-cp313-win_arm64.whl" if source_checkout
+                          else "vllm-fixture-cp313-cp313-win_arm64.whl")
+            wheel = root / wheel_folder / wheel_name
+            wheel.parent.mkdir(parents=True)
             wheel.write_bytes(b"not a wheel; package processes are intercepted")
             target = root / "selected env"
             active = root / "active env"
@@ -198,11 +205,14 @@ class InstallerTests(unittest.TestCase):
                 config["environment_argument"] = "relative selected env"
             else:
                 config["environment_argument"] = str(target)
-            if config.pop("source_checkout", False):
+            if source_checkout:
                 (root / "manifest.json").unlink()
                 source_manifest = root / "patches/vllm/manifest.json"
                 source_manifest.parent.mkdir(parents=True)
                 source_manifest.write_text(manifest_json, encoding="utf-8")
+                for directory in (root / "wheels", root / "dist"):
+                    directory.mkdir(exist_ok=True)
+                    (directory / "vllm-older-cp313-cp313-win_arm64.whl").write_bytes(b"stale fixture")
             if config.pop("active_environment", False):
                 config["active"] = str(active)
             if not config["explicit"]:
@@ -334,9 +344,18 @@ class InstallerTests(unittest.TestCase):
             self.assertIn("--no-python-downloads", resolve["args"])
 
     def test_existing_target_can_read_source_manifest_without_path_python(self):
-        with self.installation(source_checkout=True, target_exists=True, wrong_path=True, use_uv=True) as (_, target, _, _, result):
+        with self.installation(source_checkout=True, target_exists=True, wrong_path=True, use_uv=True) as (_, target, wheel, constraints, result):
             self.assert_success(result)
             self.assertTrue(all(call["executable"] != "python" for call in result["calls"]))
+            self.assert_package_arguments(result, target, wheel, constraints, uv=True)
+
+    def test_legacy_wheel_locations(self):
+        for checkout, folder in ((True, "wheels"), (True, "dist"), (False, "dist")):
+            with self.subTest(checkout=checkout, folder=folder), self.installation(
+                source_checkout=checkout, wheel_folder=folder, target_exists=True,
+            ) as (_, target, wheel, constraints, result):
+                self.assert_success(result)
+                self.assert_package_arguments(result, target, wheel, constraints)
 
     def test_missing_uv_fails_before_environment_or_package_changes(self):
         with self.installation(use_uv=True, missing_uv=True, target_exists=True) as (_, _, _, _, result):

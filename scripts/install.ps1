@@ -16,10 +16,6 @@ if ($manifestSpec.platform.os -ne 'windows' -or $manifestSpec.platform.cpu -ne '
 }
 $pythonVersion = $manifestSpec.platform.python
 $uvCommand = $null
-if (-not $WheelDirectory) {
-    $WheelDirectory = Join-Path $root 'wheels'
-    if (-not (Test-Path -LiteralPath $WheelDirectory)) { $WheelDirectory = Join-Path $root 'dist' }
-}
 function Assert-NativePython([string]$Executable, [switch]$RequireEnvironment) {
     if ([string]::IsNullOrWhiteSpace($Executable)) { throw 'Supply a native Windows ARM64 Python executable.' }
     $identity = & $Executable -c 'import json,platform,sys; print(json.dumps([sys.platform,platform.machine().lower(),list(sys.version_info[:2]),sys.prefix != sys.base_prefix]))'
@@ -31,6 +27,34 @@ function Assert-NativePython([string]$Executable, [switch]$RequireEnvironment) {
     if ($RequireEnvironment -and ($identity.Count -lt 4 -or $identity[3] -ne $true)) {
         throw 'The target Python must belong to a virtual environment.'
     }
+}
+function Get-ReleaseWheel([string]$Executable) {
+    $wheelPattern = 'vllm-*-win_arm64.whl'
+    if (-not $WheelDirectory) {
+        $wheelsRoot = Join-Path $root 'wheels'
+        $WheelDirectory = Join-Path $root 'dist'
+        if ($manifestPath -eq (Join-Path $root 'manifest.json')) {
+            if (Test-Path -LiteralPath $wheelsRoot -PathType Container) { $WheelDirectory = $wheelsRoot }
+        } else {
+            $versionFile = Join-Path $root 'src/version.py'
+            $release = & $Executable -c "import runpy,sys; print(runpy.run_path(sys.argv[1])['PROJECT_VERSION'])" $versionFile
+            if ($LASTEXITCODE -or -not $release) { throw 'Cannot determine the checkout release version.' }
+            $wheelPattern = 'vllm-{0}+rtx_spark.{1}-{2}-{3}-{4}.whl' -f $manifestSpec.vllm.version,
+                $release, $manifestSpec.build.python_tag, $manifestSpec.build.abi_tag, $manifestSpec.build.platform_tag
+            foreach ($directory in $wheelsRoot, (Join-Path $WheelDirectory $release)) {
+                if (Test-Path -LiteralPath (Join-Path $directory $wheelPattern) -PathType Leaf) {
+                    $WheelDirectory = $directory
+                    break
+                }
+            }
+        }
+    }
+    $wheelRoot = (Resolve-Path -LiteralPath $WheelDirectory).Path
+    $files = @(Get-ChildItem -LiteralPath $wheelRoot -Filter $wheelPattern -File | ForEach-Object FullName)
+    if ($files.Count -ne 1) {
+        throw "Expected one Windows ARM64 vLLM wheel matching $wheelPattern in $wheelRoot."
+    }
+    return $files
 }
 function Invoke-Uv([string[]]$UvArguments, [string]$FailureMessage) {
     # Release indexes/target and non-destructive venv defaults take precedence
@@ -57,11 +81,6 @@ function Invoke-Uv([string[]]$UvArguments, [string]$FailureMessage) {
         }
     }
 }
-$wheelRoot = (Resolve-Path -LiteralPath $WheelDirectory).Path
-$wheelPaths = @(Get-ChildItem -LiteralPath $wheelRoot -Filter 'vllm-*-win_arm64.whl' -File | ForEach-Object FullName)
-if ($wheelPaths.Count -ne 1) {
-    throw 'Expected one Windows ARM64 vLLM wheel.'
-}
 if ($UseUv -and -not $PSBoundParameters.ContainsKey('Environment') -and
     -not [string]::IsNullOrWhiteSpace($env:VIRTUAL_ENV)) {
     $Environment = $env:VIRTUAL_ENV
@@ -72,6 +91,7 @@ $Environment = [IO.Path]::GetFullPath($Environment)
 $envPython = Join-Path $Environment 'Scripts/python.exe'
 if (Test-Path -LiteralPath $envPython -PathType Leaf) {
     Assert-NativePython $envPython -RequireEnvironment
+    $wheelPaths = @(Get-ReleaseWheel $envPython)
 } else {
     if (Test-Path -LiteralPath $Environment) {
         if (-not (Test-Path -LiteralPath $Environment -PathType Container) -or
@@ -92,6 +112,7 @@ if (Test-Path -LiteralPath $envPython -PathType Leaf) {
         }
     }
     Assert-NativePython $Python
+    $wheelPaths = @(Get-ReleaseWheel $Python)
     if ($UseUv) {
         Invoke-Uv -UvArguments @('venv', '--python', $Python, '--no-project', '--no-config',
             '--no-python-downloads', $Environment) -FailureMessage 'uv virtual environment creation failed.'

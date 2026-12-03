@@ -43,9 +43,17 @@ def payload():
     files = {name: pe() if name.endswith(".pyd") else b"# synthetic CPU fixture\n" for name in required}
     files["vllm/__init__.py"] = (
         b"from vllm._rtx_spark.runtime.bootstrap import initialize as _rtx_spark_initialize\n_rtx_spark_initialize()\n")
+    files["vllm/models/qwen4_exp/nvidia/mtp.py"] = (
+        b"def compute_logits(model, hidden):\n"
+        b"    from vllm._rtx_spark.recipes.qwen3_8_flash_next.helpers.mbx_draft_head2 import logits\n"
+        b"    return logits(model, hidden)\n")
     files["vllm/engine/arg_utils.py"] = (
         b"from vllm._rtx_spark.runtime import prepare_engine_args, configure_engine\n"
         b"def create_config(args):\n    prepare_engine_args(args)\n    configure_engine(args)\n")
+    files["vllm/v1/engine/core.py"] = (
+        b"from vllm._rtx_spark import shared_prefix, dual_cohort\n"
+        b"def add(engine, request):\n    dual_cohort.switch_before_admission(engine, request)\n"
+        b"    shared_prefix.mark(engine, request)\n")
     files[wheel_check.RTX_SPARK + "manifest.json"] = json.dumps(wheel_check.MANIFEST).encode()
     files[wheel_check.ADAPTER.replace(".", "/") + ".py"] = b"# release adapter fixture\n"
     prefix = wheel_check.RTX_SPARK + "assets/native/"
@@ -116,8 +124,8 @@ class WheelTests(unittest.TestCase):
         self.assertEqual(len(report["wheels"]), 1)
         result = report["wheels"][0]
         self.assertEqual(result["distribution"], "vllm")
-        self.assertEqual(result["asset_manifests"], {"native_assets": 6, "kernel_assets": 8})
-        self.assertEqual(sum(item["architecture"] == "ARM64" for item in result["native"]), 13)
+        self.assertEqual(result["asset_manifests"], {"native_assets": 9, "kernel_assets": 8})
+        self.assertEqual(sum(item["architecture"] == "ARM64" for item in result["native"]), 16)
         self.assertEqual(sum(item["architecture"] == "CUDA" for item in result["native"]), 1)
 
     def test_rejects_old_two_wheel_invocation(self):
@@ -208,6 +216,13 @@ class WheelTests(unittest.TestCase):
         files["vllm/engine/arg_utils.py"] = files["vllm/engine/arg_utils.py"].replace(
             b"vllm._rtx_spark.runtime", b"vllm_rtx_spark.runtime")
         with self.assertRaisesRegex(wheel_check.WheelError, "Missing RTX Spark hook"):
+            wheel_check.validate_wheel(wheel(self.directory, files))
+
+    def test_rejects_missing_default_checkpoint_call(self):
+        files = payload()
+        core = "vllm/v1/engine/core.py"
+        files[core] = files[core].replace(b"shared_prefix.mark(engine, request)", b"pass")
+        with self.assertRaisesRegex(wheel_check.WheelError, "shared_prefix.mark"):
             wheel_check.validate_wheel(wheel(self.directory, files))
 
     def test_rejects_missing_or_wrong_torch_pin(self):

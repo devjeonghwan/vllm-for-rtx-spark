@@ -4,6 +4,7 @@ from contextlib import contextmanager, redirect_stdout
 import io
 import json
 from pathlib import Path
+import re
 import runpy
 import tempfile
 import unittest
@@ -13,8 +14,42 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGER = runpy.run_path(ROOT / "scripts/package_release.py")
 
+EXPECTED_BENCHMARKS = {
+    "benchmarks/README.md",
+    "benchmarks/requirements.txt",
+    "benchmarks/reference/README.md",
+    "benchmarks/reference/prepare_speed.py",
+    "benchmarks/reference/run_speed.py",
+    "benchmarks/sparkdash/quality.mjs",
+    "benchmarks/sparkdash/run.mjs",
+    "benchmarks/tests/test_throughput.py",
+    "benchmarks/throughput/bench_continuation.py",
+    "benchmarks/throughput/bench_prefix_quality.py",
+    "benchmarks/throughput/bench_prefix_reuse.py",
+    "benchmarks/throughput/prompts.json",
+    "benchmarks/throughput/run.py",
+    "benchmarks/throughput/run_tensorfold.py",
+}
+
 
 class InstallationPackagingTests(unittest.TestCase):
+    def test_bundled_benchmark_docs_resolve_their_public_tools_and_results(self):
+        bench = ROOT / "benchmarks"
+        public = {bench / name for name in PACKAGER["BENCHMARK_SOURCE_FILES"]}
+        for doc in [ROOT / "README.md", *sorted(path for path in public if path.suffix == ".md")]:
+            body = doc.read_text(encoding="utf-8")
+            targets = {ROOT / name for name in re.findall(
+                r"\bbenchmarks/(?:reference|sparkdash|throughput)/[\w./-]+\.(?:py|mjs|json)\b", body)}
+            for href in re.findall(r"\]\(([^\s)]+)\)", body):
+                if not href.startswith(("#", "http:", "https:")):
+                    targets.add((doc.parent / href.partition("#")[0]).resolve())
+            for target in targets:
+                if not target.is_relative_to(bench):
+                    continue
+                with self.subTest(doc=doc.relative_to(ROOT), target=target.relative_to(ROOT)):
+                    self.assertTrue(target in public or target.is_dir() and any(
+                        child.is_relative_to(target) for child in public))
+
     @contextmanager
     def prepared_release(self):
         parent = ROOT / ".build/installation-packaging-tests"
@@ -27,17 +62,17 @@ class InstallationPackagingTests(unittest.TestCase):
                 "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "sources.lock.json", "assets/vllm.png", "assets/monitor-screenshot.png",
                 "configs/model/gpu.yaml", "requirements/constraints.txt", "scripts/install.ps1",
                 "patches/vllm/manifest.json",
-                "benchmarks/README.md", "benchmarks/requirements.txt", "benchmarks/reference/README.md",
-                "benchmarks/throughput/run.py",
-                "benchmarks/throughput/prompts.json", "benchmarks/tests/test_throughput.py",
+                *EXPECTED_BENCHMARKS, "scripts/README.md", "tests/README.md",
                 # Developer sources and private results are not installation inputs.
                 "src/version.py", "third_party/vendor/source.cpp", "tests/private_test.py",
                 "benchmarks/results.json", "research/private.txt",
                 "benchmarks/run.py", "benchmarks/workloads.json", "benchmarks/test_run.py",
                 "benchmarks/quick.py", "benchmarks/quick_workloads.json", "benchmarks/speed_coding.py",
                 "benchmarks/speed_coding_cases.json", "benchmarks/speed_coding_full_cases.json",
-                "benchmarks/results/raw.json", "benchmarks/.cache/state.json", "benchmarks/run.log",
+                "benchmarks/results/raw.json", "benchmarks/.cache/state.json", "benchmarks/run.log", "benchmarks/p14-results.json",
                 "benchmarks/reference/dataset.jsonl", "benchmarks/reference/unreviewed_client.py",
+                "benchmarks/sparkdash/private-sweep.json",
+                "benchmarks/throughput/qwen-competitive-p14-results.json",
             }
             for name in files:
                 path = root / name
@@ -76,9 +111,7 @@ class InstallationPackagingTests(unittest.TestCase):
                 "wheels/" + wheel.name, "manifest.json", "README.md", "LICENSE",
                 "THIRD_PARTY_NOTICES.md", "sources.lock.json", "build-info.json", "assets/vllm.png", "assets/monitor-screenshot.png",
                 "configs/model/gpu.yaml", "requirements/constraints.txt", "scripts/install.ps1",
-                "benchmarks/README.md", "benchmarks/requirements.txt", "benchmarks/reference/README.md",
-                "benchmarks/throughput/run.py",
-                "benchmarks/throughput/prompts.json", "benchmarks/tests/test_throughput.py",
+                *EXPECTED_BENCHMARKS, "scripts/README.md", "tests/README.md",
             })
             self.assertEqual(len(names), len(set(names)))
             self.assertTrue(all(path.is_file() for path, _ in entries))

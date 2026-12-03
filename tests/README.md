@@ -1,16 +1,13 @@
 # Tests
 
-Use native Windows ARM64 Python with the project dependencies installed.
-Build-flow tests also require CMake, Ninja and Git; they do not compile native code.
+Run from the repository root with native Windows ARM64 Python 3.13 and the project dependencies installed. Build tests also require CMake, Ninja and Git.
+
+Point `VLLM_RTX_SPARK_SOURCE_DIR` to the [prepared vLLM source](../scripts/README.md), or leave it unset to skip source-dependent tests.
 
 ```powershell
 $env:CUDA_VISIBLE_DEVICES = '-1'
-$env:VLLM_RTX_SPARK_SOURCE_DIR = 'C:\path\to\prepared-vllm'
+$env:VLLM_RTX_SPARK_SOURCE_DIR = (Resolve-Path .build/vllm-src).Path
 python -I -X utf8 -B -m unittest discover -s tests -p '*_test.py'
 ```
 
-Prepare the source with `python scripts/build_vllm.py prepare --source-dir <path>`. Add `--upstream-dir <pinned-checkout>` to use a local upstream checkout.
-
-Without the source variable, source-based tests are skipped. An invalid configured path fails.
-
-`smoke_api.py` is a manual HTTP check against a running model server.
+With a local Qwen server running, use `python tests/smoke_api.py` to check the chat API at `http://127.0.0.1:8000`.

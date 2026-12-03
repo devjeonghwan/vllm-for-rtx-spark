@@ -317,7 +317,7 @@ print(json.dumps({"initialize_callable": callable(bootstrap.initialize),
                 patch.object(runtime, "cache_root", return_value=Path(directory)), \
                 patch.dict(os.environ, {}, clear=True):
             def publish(_):
-                qwen3_8_flash_next._configure_draft_min_depth({"draft_min_depth": 3})
+                qwen3_8_flash_next._configure_draft_depths({"draft_min_depth": 3})
                 return json.loads(Path(os.environ["MBX_DEPTH_CFG"]).read_bytes())
 
             with ThreadPoolExecutor(max_workers=8) as executor:

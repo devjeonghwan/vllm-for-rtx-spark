@@ -3,7 +3,7 @@ from __future__ import annotations
 import json, os, re, struct, sys
 from collections import OrderedDict
 from pathlib import Path
-from .csf_codec import decode_csf_torch
+from .csf_codec import decode_checkpoint_scale
 
 class CSFCheckpoint:
     """Read immutable small tensors by file offsets without mapping a shard.
@@ -137,7 +137,7 @@ class CSFCheckpoint:
                 consumed += count
             tensor = torch.frombuffer(payload, dtype=dtype)
         else:
-            tensor = torch.empty(0, dtype=dtype)
+            tensor = torch.empty(0, dtype=dtype, device='cpu')
         self.stats['payload_reads'] += 1
         self.stats['payload_bytes'] += byte_length
         self.stats['maximum_payload_bytes'] = max(
@@ -182,12 +182,10 @@ class CSFCheckpoint:
         fixed = self.read_tensor(fixed_name)
         if fixed.dtype != torch.uint8 or tuple(fixed.shape) != (rows // 16, 16 * (1 + columns // 2)):
             raise ValueError('Unexpected original fixed scale tensor')
-        fixed_bytes = fixed.numpy().tobytes()
         exceptions = self.read_tensor(exceptions_name)
         if exceptions.dtype != torch.uint32 or exceptions.ndim != 1:
             raise ValueError('Unexpected original exception tensor')
-        exception_bytes = exceptions.view(torch.uint8).numpy().tobytes()
-        decoded = decode_csf_torch(fixed_bytes, exception_bytes, rows, columns).view(torch.float8_e4m3fn)
+        decoded = decode_checkpoint_scale(fixed, exceptions, rows, columns).view(torch.float8_e4m3fn)
         self.stats['decoded_projections'] += 1
         self.stats['reconstructed_scale_bytes'] += rows * columns
         self.stats['maximum_projection_scale_bytes'] = max(self.stats['maximum_projection_scale_bytes'], rows * columns)

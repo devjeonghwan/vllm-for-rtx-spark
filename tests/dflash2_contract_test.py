@@ -137,13 +137,17 @@ class Contracts(unittest.TestCase):
             ("use_eagle", "use_dflash", "use_dspark", "needs_eagle_block_drop", "use_eagle_block_drop")]
         cls = ast.ClassDef(name="Policy", bases=[], keywords=[], body=methods, decorator_list=[])
         mod = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
-        scope = {}
+        scope = {"dual_cohort": NS(enabled=lambda: False)}
         exec(compile(mod, "source-only-policy", "exec"), scope)
-        for method in ("eagle", "eagle3", "mtp", "dflash", "dspark", "ngram"):
-            for disabled in (False, True):
-                value = scope["Policy"]()
-                value.method, value.disable_eagle_block_drop = method, disabled
-                self.assertEqual(value.use_eagle_block_drop(), method in ("eagle", "eagle3", "mtp") and not disabled)
+        for dual in (False, True):
+            scope["dual_cohort"].enabled = lambda: dual
+            for method in ("eagle", "eagle3", "mtp", "dflash", "dspark", "ngram"):
+                for disabled in (False, True):
+                    with self.subTest(dual=dual, method=method, disabled=disabled):
+                        value = scope["Policy"]()
+                        value.method, value.disable_eagle_block_drop = method, disabled
+                        drops = method in ("eagle", "eagle3", "mtp") or (method == "dflash" and dual)
+                        self.assertEqual(value.use_eagle_block_drop(), drops and not disabled)
 
     @unittest.skipUnless(SITE, "Set VLLM_RTX_SPARK_SOURCE_DIR for composed-source contracts")
     def test_external_draft_request_context_boundary(self):

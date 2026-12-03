@@ -170,10 +170,9 @@ class HeadContractTests(unittest.TestCase):
             def load_draft_model(self, target_model, names):
                 pass
         module.DFlashSpeculator = OriginalOwner
-        called = []
-        with patch.dict(sys.modules, {UTILS: utils, OWNER: module}), patch.object(head, "convert", side_effect=lambda *args: called.append(args)):
+        with patch.dict(sys.modules, {UTILS: utils, OWNER: module}), patch.object(head, "convert") as convert:
             self.assertIs(head.maybe_convert(owner, draft, target), draft)
-            self.assertEqual(called, [(draft, target_head, target)])
+            convert.assert_called_once_with(draft, target_head, target, gpu_fingerprint=True)
             status = head.status()
             self.assertTrue(status["installed"])
             self.assertTrue(status["startup_hook_binding_intact"])

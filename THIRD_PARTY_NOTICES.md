@@ -14,4 +14,4 @@
 - DFlash2 completed-layer target features follow z-lab/dflash at the revision recorded in `sources.lock.json`; external draft weights are obtained separately.
 - DFlash2 context K-norm/RoPE reuses the original SGLang Apache-2.0 kernel; the adapter, original notice and license are in `src/kernels/dflash2/`. Candidate edge scoring reuses the pinned Apache-2.0 vLLM Beam source with its original notices.
 - The optional DFlash2 full-vocabulary NVFP4 draft head reuses the recipe's quantizer and pinned vLLM Marlin path. Conversion applies to a separate draft copy; the target head is preserved.
-- DFlash prefix handling backports merged vLLM PR #54163 and the SWA portion of closed/unmerged PR #54397. Their precise origins and upstream status are recorded in `sources.lock.json`; the latter is a local adaptation, not an upstream release certification.
+- DFlash prefix handling incorporates vLLM PR #54163 and a local adaptation of the sliding-window attention changes from PR #54397. [Source revisions and upstream status](sources.lock.json)

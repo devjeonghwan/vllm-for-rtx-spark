@@ -152,6 +152,23 @@ def make_loader_class(default_loader):
             self._mbx_selected = None
             self._mbx_iterating = False
 
+        def load_model(self, vllm_config, model_config, prefix=""):
+            settings = (vllm_config.additional_config or {}).get("rtx_spark", {})
+            model = super().load_model(vllm_config, model_config, prefix)
+            if model_config is vllm_config.model_config and settings.get("target_lossless_bf16_head", False):
+                from ..lossless_head import install
+
+                install(model, vllm_config)
+            if model_config is vllm_config.model_config and settings.get("target_mxfp8_marlin_out", False):
+                from ..mxfp8_output import install
+
+                install(model, vllm_config)
+            if model_config is vllm_config.model_config and settings.get("target_nvfp4_attn_in", False):
+                from ..nvfp4_attn_input import install
+
+                install(model, vllm_config)
+            return model
+
         def _prepare_weights(
             self,
             model_name_or_path,
@@ -196,10 +213,8 @@ def make_loader_class(default_loader):
                     self.mbx_windows_source_stats.append(checkpoint.stats)
                     selection = self._mbx_selected
                     if source.is_unused_weight is not None:
-                        selection = lambda name, prior=selection: (
-                            (prior is None or prior(name))
-                            and not source.is_unused_weight(name)
-                        )
+                        def selection(name, prior=selection):
+                            return (prior is None or prior(name)) and not source.is_unused_weight(name)
                     yield from iterate_original(
                         checkpoint,
                         files,

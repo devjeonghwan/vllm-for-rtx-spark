@@ -324,7 +324,7 @@ def main():
     parser.add_argument("--upstream-dir", type=Path, help="Optional local checkout of the pinned upstream commit")
     parser.add_argument("--native-dir", type=Path, help="Directory containing both completed ARM64 extensions for wheel mode")
     parser.add_argument("--build-dir", type=Path)
-    parser.add_argument("--output", type=Path, default=ROOT / "dist")
+    parser.add_argument("--output", type=Path, default=ROOT / "dist" / PROJECT_VERSION)
     parser.add_argument("--jobs", type=int, default=2, choices=range(1, 9))
     args = parser.parse_args()
     if args.command in ("build", "wheel"):

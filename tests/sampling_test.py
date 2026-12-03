@@ -12,7 +12,7 @@ import runpy
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -115,6 +115,58 @@ def verify_function(path):
 
 
 class SamplingTests(unittest.TestCase):
+    def test_single_greedy_uses_stock_processors_and_verified_draft_ids(self):
+        owner, logits, slots = fixture()
+        idx = slots[:1]
+        owner.enable_adaptive_verification = False
+        owner.sampler.sampling_states.temperature.np[idx] = 0
+        # min_tokens blocks EOS through LogitBiasState during the prose benchmark.
+        owner.sampler.logits_processors[0].use_logit_bias[idx] = True
+        processed, sampled, count = object(), object(), object()
+        owner.sampler.apply_sampling_params = Mock(return_value=processed)
+        fast = Mock(return_value=(sampled, count))
+        draft, pos, cu, mapping, expanded, local, lengths = [object() for _ in range(7)]
+        verified = SimpleNamespace(ndim=1, shape=(8,), stride=lambda axis: 1)
+        args = (owner, logits, None, draft, pos, cu, mapping, idx, expanded, local, lengths, verified)
+        with (
+            patch.dict(sys.modules, {"_rtx_spark.kernels.sampling.greedy": SimpleNamespace(verify=fast)}),
+            patch.dict(os.environ, MBX_GREEDY_VERIFY="0"),
+        ):
+            self.assertIsNone(sampling.try_verify(*args))
+            owner.sampler.apply_sampling_params.assert_not_called()
+            with patch.dict(os.environ, MBX_GREEDY_VERIFY="1"):
+                self.assertEqual(sampling.try_verify(*args), (processed, sampled, count))
+            owner.sampler.apply_sampling_params.assert_called_once_with(
+                logits, expanded, mapping, idx, pos, draft, local, lengths
+            )
+            fast.assert_called_once_with(processed, verified, owner.num_speculative_steps)
+
+    def test_single_greedy_fallback(self):
+        owner, logits, slots = fixture()
+        idx = slots[:1]
+        owner.enable_adaptive_verification = False
+        sampler = owner.sampler
+        states = sampler.sampling_states
+        states.temperature.np[idx] = 0
+        verified = SimpleNamespace(ndim=1, shape=(8,), stride=lambda axis: 1)
+        self.assertFalse(sampling._single_greedy(owner, logits, slots, None, verified))
+        other_vocab = SimpleNamespace(shape=(4, 7, 4096))
+        self.assertFalse(sampling._single_greedy(owner, logits, idx, other_vocab, verified))
+        for obj, attr, value in (
+            (states.temperature, "np", np.ones(4)),
+            (states, "num_logprobs", np.full(4, 5)),
+            (sampler, "logprobs_mode", "processed_logits"),
+            (sampler, "trace_replay_state", object()),
+            (sampler, "return_sampling_mask", True),
+            (owner, "enable_adaptive_verification", True),
+            (owner, "synthetic_conditional_rates", object()),
+            (owner, "watermark_key", 42),
+            (logits, "shape", (9, 2051)),
+            (verified, "stride", lambda axis: 2),
+        ):
+            with self.subTest(attr=attr), patch.object(obj, attr, value):
+                self.assertFalse(sampling._single_greedy(owner, logits, idx, None, verified))
+
     def test_noncontiguous_request_slots_use_selected_state(self):
         owner, logits, idx = fixture()
         owner.sampler.sampling_states.min_p.np[1] = 0.5

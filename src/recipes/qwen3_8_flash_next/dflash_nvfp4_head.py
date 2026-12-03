@@ -1,8 +1,8 @@
 """DFlash loader boundary for the previously tested recipe NVFP4 head.
 
 No new quantization/GEMM algorithm; target head stays read-only. Imports are CPU
-only until original draft loading reaches the configured late hook. Startup full-weight SHA
-checks copy bounded CPU chunks twice; no weights are serialized.
+only until original draft loading reaches the configured late hook. Startup computes
+two independent content identities over every logical byte of the target weight.
 """
 from __future__ import annotations
 import copy
@@ -80,7 +80,17 @@ def hash_weight(weight, *, chunk_rows=CHUNK_ROWS):
         "GPU_full_weight_clone_bytes": 0, "weights_written_to_files": False}
 
 
-def convert(draft, target_head, target_model=None):
+def _content_identity(weight, gpu_fingerprint):
+    from . import head_fingerprint
+
+    if gpu_fingerprint and head_fingerprint.supported(weight):
+        return head_fingerprint.digest_weight(weight)
+    standard = hash_weight(weight)
+    return {**standard, "algorithm": "sha256", "digest": standard["sha256"],
+            "bytes": weight.numel() * weight.element_size()}
+
+
+def convert(draft, target_head, target_model=None, *, gpu_fingerprint=True):
     """Shared original head -> separate original recipe copy, before Graphs."""
     global _OWNERS, _ACTIVATION, _FAILURE
     if _OWNERS is not None:
@@ -107,15 +117,16 @@ def convert(draft, target_head, target_model=None):
     peak_before = torch.cuda.max_memory_allocated(weight.device)
     reserved_before = torch.cuda.memory_reserved(weight.device)
     reserved_peak_before = torch.cuda.max_memory_reserved(weight.device)
-    checksum_before = hash_weight(weight)
+    checksum_before = _content_identity(weight, gpu_fingerprint)
     try:
         replacement, aliases = core.replace_draft_head(draft, target_head)
-        checksum_after = hash_weight(weight)
+        checksum_after = _content_identity(weight, gpu_fingerprint)
         after = module_metadata(target_head)
         tree_after = target_tree_metadata(whole_target)
         assert tree_before == tree_after, "Whole target module/parameter/buffer identity or metadata changed"
         assert before == after, "Target object/parameter/buffer metadata changed"
-        assert checksum_before["sha256"] == checksum_after["sha256"], "Target full-weight bytes changed"
+        if checksum_before != checksum_after:
+            raise RuntimeError("Target full-weight content identity changed during draft conversion")
         assert target_head.weight is weight and draft.lm_head is replacement and replacement is not target_head
         assert replacement.shard_indices is not target_head.shard_indices
         assert dataclasses.asdict(replacement.shard_indices) == shard_before
@@ -125,7 +136,7 @@ def convert(draft, target_head, target_model=None):
         assert replacement._rtx_nvfp4_head["rows"] == rows and replacement._rtx_nvfp4_head["columns"] == columns
         _OWNERS = {"target": target_head, "target_weight": weight, "draft": draft, "holder": replacement,
                    "whole_target": whole_target, "whole_target_tree_before": tree_before}
-        _ACTIVATION = {"schema": "dflash-original-NVFP4-head-activation-v1", "pid": os.getpid(),
+        _ACTIVATION = {"schema": "dflash-original-NVFP4-head-activation-v2", "pid": os.getpid(),
             "rows": rows, "columns": columns, "full_vocabulary": True,
             "target_module_before": before, "target_module_after": after,
             "target_full_weight_before": checksum_before, "target_full_weight_after": checksum_after,
@@ -178,17 +189,24 @@ def maybe_convert(speculator, draft, target_model):
     if not isinstance(options, dict):
         return draft
     nested = options.get("optimizations", {})
-    key = "dflash2_nvfp4_head"
-    flat_present = key in options
-    nested_present = isinstance(nested, dict) and key in nested
-    if not flat_present and not nested_present:
-        return draft
-    supplied = ([options[key]] if flat_present else []) + ([nested[key]] if nested_present else [])
-    if any(type(value) is not bool for value in supplied):
-        raise TypeError("rtx_spark.dflash2_nvfp4_head must be bool")
-    if len(supplied) == 2 and supplied[0] != supplied[1]:
-        raise ValueError("Conflicting RTX Spark setting: dflash2_nvfp4_head")
-    if not supplied[0]:
+
+    def enabled(key, default=False):
+        values = [d[key] for d in (options, nested) if isinstance(d, dict) and key in d]
+        if any(type(value) is not bool for value in values):
+            raise TypeError(f"rtx_spark.{key} must be bool")
+        if len(set(values)) > 1:
+            raise ValueError(f"Conflicting RTX Spark setting: {key}")
+        return values[0] if values else default
+
+    query_fp8 = enabled("dflash2_fp8_linears")
+    batched = enabled("dflash2_fp8_batched_queries")
+    if batched and not query_fp8:
+        raise ValueError("dflash2_fp8_batched_queries requires dflash2_fp8_linears")
+    if query_fp8:
+        from .dflash_fp8_linears import install
+
+        install(speculator.vllm_config, draft, target_model, batched=batched)
+    if not enabled("dflash2_nvfp4_head"):
         return draft
     config = speculator.vllm_config
     speculative = config.speculative_config
@@ -214,7 +232,7 @@ def maybe_convert(speculator, draft, target_model):
         raise RuntimeError("Original target/DFlash head sharing was not established")
     _LOAD_OWNER = DFlashSpeculator.load_draft_model
     _LATE_HOOK_CALLED = True
-    convert(draft, target_head, target_model)
+    convert(draft, target_head, target_model, gpu_fingerprint=enabled("dflash2_gpu_head_fingerprint", True))
     return draft
 
 

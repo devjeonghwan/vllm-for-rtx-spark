@@ -1,29 +1,33 @@
 # NVIDIA reference benchmarks
 
-The [main README](../../README.md#nvidia-reference) quotes NVIDIA's [Windows llama.cpp recipe](https://nvidia.github.io/local-ai-inference-recipes/hardware/rtx-spark/index.html?model=qwen%2Fqwen3.8-flash-next&os=windows&backend=llama-cpp&memory=78&precision=iq4-xs&variant=vision-mtp&memoryConfig=128). Its IQ4_XS measurements are reference results; this project's NVFP4 measurements use vLLM. Keep backend, precision, context limit and client metric with each result.
+The [README comparison](../../README.md#vs-nvidias-llamacpp-recipe) uses vLLM with NVFP4 and [NVIDIA's Windows llama.cpp recipe](https://nvidia.github.io/local-ai-inference-recipes/hardware/rtx-spark/index.html?model=qwen%2Fqwen3.8-flash-next&os=windows&backend=llama-cpp&memory=78&precision=iq4-xs&variant=vision-mtp&memoryConfig=128) with IQ4_XS.
 
 ## SPEED-Bench coding
 
-Use the [SPEED-Bench dataset](https://huggingface.co/datasets/nvidia/SPEED-Bench) and NVIDIA's [measurement framework and data preparation instructions](https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/specdec_bench). The reported workload is the full coding category: 80 conversations and 89 requests in canonical order, concurrency 1, natural EOS and an 8,192-token output cap. Follow-up turns retain generated assistant history.
+The coding split contains 80 conversations and 89 requests, sent in dataset order at concurrency 1. Follow-up turns retain generated assistant history. Generation uses natural EOS and an 8,192-token output cap.
 
-Some dataset prompts are masked and must be fetched from their original sources by the measurement framework. Running the unprepared dataset does not reproduce the full workload. The project measurements used this [dataset snapshot](https://huggingface.co/datasets/nvidia/SPEED-Bench/tree/454f88454792dfa3ccfd7ef15fff248efde44cd1).
+The preparation script verifies the [dataset snapshot](https://huggingface.co/datasets/nvidia/SPEED-Bench/tree/454f88454792dfa3ccfd7ef15fff248efde44cd1) and restores the ten masked prompts from their original sources. [NVIDIA data preparation and measurement framework](https://github.com/NVIDIA/Model-Optimizer/tree/main/examples/specdec_bench)
 
-NVIDIA's llama.cpp reference uses the [upstream SPEED client](https://github.com/ggml-org/llama.cpp/blob/efe3626b119ff81033e309c3ba07a770bef2c546/tools/server/bench/speed-bench/speed_bench.py) and server-native decode timings. This project's historical SPEED figures average each conversation's output tokens divided by its vLLM engine decode time. The stock llama.cpp client does not reproduce that vLLM metric; SSE delivery rates and request wall-time throughput are separate measurements.
+NVIDIA's [llama.cpp SPEED client](https://github.com/ggml-org/llama.cpp/blob/5320c87ff0d994845b44ce7976f10055ec697447/tools/server/bench/speed-bench/speed_bench.py) uses server-native decode timings. The vLLM client divides each conversation's output token count by its engine decode time and reports the arithmetic mean of the 80 rates as `mean_engine_decode_tok_s` in `summary.json`.
+
+Start vLLM with `--enable-per-request-metrics`.
+
+```powershell
+uv run --no-project --python cpython-3.13-windows-x86_64 --with pyarrow python benchmarks/reference/prepare_speed.py --directory benchmarks/results/speed-data
+python benchmarks/reference/run_speed.py --coding benchmarks/results/speed-data/coding.json --output benchmarks/results/speed --model Qwen/Qwen3.8-Flash-Next
+```
 
 ## AA-AgentPerf-local
 
-Use [AA-AgentPerf-local](https://github.com/ArtificialAnalysis/aa-agentperf-local/tree/70e1b996e05f) with its bundled `agentperf-default-v1` replay: eight tasks and 168 turns with recorded output lengths. Full replay requires at least a 65,536-token context; a shorter context is a different workload.
-
-Run against an existing server using its served model ID:
+The [AA-AgentPerf-local](https://github.com/ArtificialAnalysis/aa-agentperf-local/tree/70e1b996e05f) `agentperf-default-v1` replay runs eight tasks and 168 turns with recorded output lengths. Use a context of at least 65,536 tokens. Start each preset with an empty prefix cache and use the same cache namespace.
 
 ```powershell
 $ApiBase = "http://127.0.0.1:8000/v1"
-$ModelId = "MODEL_ID"
+$ModelId = "Qwen/Qwen3.8-Flash-Next"
+$namespace = "7 2 7 3 5 3 8 6 9 2 8 8 3 1 3 9 0 4 5 3 5 9 1 3 6 6 1 6 2 4 2 8"
 git clone https://github.com/ArtificialAnalysis/aa-agentperf-local.git benchmarks/results/aa-agentperf-local
 git -C benchmarks/results/aa-agentperf-local checkout 70e1b996e05f
-uv run --project benchmarks/results/aa-agentperf-local agentperf-local run --replay agentperf-default-v1 --base-url $ApiBase --model $ModelId --client python --tool-choice none --no-power --no-progress --output-dir benchmarks/results/agentperf
+uv run --project benchmarks/results/aa-agentperf-local agentperf-local run --replay agentperf-default-v1 --base-url $ApiBase --model $ModelId --client python --tool-choice none --no-power --no-progress --cache-namespace $namespace --output-dir benchmarks/results/agentperf
 ```
 
-Report `measured_duration_ms / 1000` from `summary.json` as completion seconds. This is distinct from summed request latency or the client process's wall time. Replay measures serving performance, not success at executing live agent tasks.
-
-Download upstream tools and data locally; keep them and generated outputs under the ignored `benchmarks/results/` directory.
+Completion time in seconds is `measured_duration_ms / 1000` from `summary.json`.

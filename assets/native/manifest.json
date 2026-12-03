@@ -11,6 +11,11 @@
       "file": "marlin_csf.sm121a.cubin",
       "origin": "myllmbox v5.3.1 libmbx_marlin_csf.so; original SM121a device payload"
     },
+    "csf_decode": {
+      "file": "rtx_csf_decode.dll",
+      "abi": 1,
+      "origin": "Built from src/kernels/csf/decode_checkpoint.cpp"
+    },
     "ple_nvme": {
       "file": "mbx_ple_nvme.dll",
       "origin": "Built from src/runtime/ple/native/nvme.cpp"
@@ -31,6 +36,16 @@
       "file": "rtx_hc_upmix.dll",
       "abi": 2,
       "origin": "Built from this repository's src and third_party trees"
+    },
+    "lossless_head": {
+      "file": "rtx_lossless_head.dll",
+      "abi": 1,
+      "origin": "Built from maintained src and pinned dependency sources"
+    },
+    "head_fingerprint": {
+      "file": "rtx_head_fingerprint.dll",
+      "abi": 1,
+      "origin": "Built from src/kernels/head_fingerprint/sha256_leaves.cu"
     }
   }
 }

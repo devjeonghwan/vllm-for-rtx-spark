@@ -16,9 +16,17 @@ BENCHMARK_SOURCE_FILES = (
     "README.md",
     "requirements.txt",
     "reference/README.md",
-    "throughput/run.py",
-    "throughput/prompts.json",
+    "reference/prepare_speed.py",
+    "reference/run_speed.py",
+    "sparkdash/quality.mjs",
+    "sparkdash/run.mjs",
     "tests/test_throughput.py",
+    "throughput/bench_continuation.py",
+    "throughput/bench_prefix_quality.py",
+    "throughput/bench_prefix_reuse.py",
+    "throughput/prompts.json",
+    "throughput/run.py",
+    "throughput/run_tensorfold.py",
 )
 
 
@@ -30,10 +38,10 @@ def archive(output, entries):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "dist")
+    parser.add_argument("--output", type=Path, default=ROOT / "dist" / VERSION)
     args = parser.parse_args()
     output = args.output.resolve()
-    output.mkdir(exist_ok=True)
+    output.mkdir(parents=True, exist_ok=True)
     install_archive = output / f"vllm-for-rtx-spark-{VERSION}-win_arm64.zip"
     if install_archive.exists():
         raise FileExistsError("Release output already exists: " + install_archive.name)
@@ -53,7 +61,8 @@ def main():
     for folder in ("configs", "requirements"):
         install_entries.extend((path, path.relative_to(ROOT).as_posix())
                                for path in (ROOT / folder).rglob("*") if path.is_file())
-    install_entries.append((ROOT / "scripts/install.ps1", "scripts/install.ps1"))
+    for name in ("scripts/install.ps1", "scripts/README.md", "tests/README.md"):
+        install_entries.append((ROOT / name, name))
     for name in BENCHMARK_SOURCE_FILES:
         path = ROOT / "benchmarks" / name
         if not path.is_file():

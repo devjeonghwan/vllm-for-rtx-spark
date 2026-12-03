@@ -82,7 +82,7 @@ def backend_support_function():
         source = (SITE / "vllm/utils/b12x.py").read_text(encoding="utf-8")
     else:
         # The complete added function is tested even without an upstream tree.
-        source = (ROOT / "patches/vllm/0013-runtime-model-boundaries.patch").read_text(encoding="utf-8")
+        source = (ROOT / "patches/vllm/0003-model-loading-and-gpu-kernels.patch").read_text(encoding="utf-8")
         lines = source.splitlines()
         start = next(i for i, line in enumerate(lines) if line.startswith("+def check_b12x_backend_support("))
         chosen = []

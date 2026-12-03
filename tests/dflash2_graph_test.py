@@ -170,7 +170,7 @@ class Descriptor:
     num_active_loras: int = 0
     num_ubatches: int = 1
 
-def functions(path):
+def functions(path, *, dual_draft=False):
     tree = ast.parse(path.read_text(encoding='utf-8'))
     init = next(n for c in tree.body if isinstance(c, ast.ClassDef) and c.name == 'CudaGraphManager'
                 for n in c.body if isinstance(n, ast.FunctionDef) and n.name == '_init_candidates')
@@ -183,19 +183,25 @@ def functions(path):
     defs = [n for n in schedule.body if isinstance(n, (ast.FunctionDef, ast.Assign))]
     future = ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)
     env = {'CUDAGraphMode': Mode, 'BatchExecutionDescriptor': Descriptor, '_mbx_depth': None,
+           'dual_cohort': SimpleNamespace(enabled=lambda: dual_draft),
            'defaultdict': defaultdict, 'product': product, 'groupby': groupby,
            'round_up': lambda n, size: ((n + size - 1) // size) * size}
     module = ast.fix_missing_locations(ast.Module(body=[future, *defs, compatible, init, dispatch], type_ignores=[]))
     exec(compile(module, str(path), 'exec'), env)
     return env
 
-def manager(path, fixed, budget=3, *, dynamic=True, method='dflash'):
-    env = functions(path)
+def manager(path, fixed, budget=3, *, dynamic=True, method='dflash', costs=None, dual_draft=False):
+    env = functions(path, dual_draft=dual_draft)
     config = SimpleNamespace(num_speculative_tokens_per_batch_size=[(1,7,7),(8,16,budget)],
                              uses_dynamic_speculative_decoding=lambda: dynamic, method=method)
     vllm = SimpleNamespace(speculative_config=config, num_speculative_tokens=7,
                            cache_config=SimpleNamespace(use_recoverssm=True))
-    value = SimpleNamespace(vllm_config=vllm, decode_query_len=8, max_num_reqs=16, _mbx_depth=None,
+    if costs:
+        vllm.additional_config = {"rtx_spark": {"dflash2_verify_cost_us": costs}}
+    class ModelCudaGraphManager(SimpleNamespace):
+        pass
+    manager_type = SimpleNamespace if fixed else ModelCudaGraphManager
+    value = manager_type(vllm_config=vllm, decode_query_len=8, max_num_reqs=16, _mbx_depth=None,
         compilation_config=SimpleNamespace(cudagraph_capture_sizes=CAPTURE,max_cudagraph_capture_size=128),
         cudagraph_mode=Mode.DECODE_ONLY if fixed else Mode.BOTH, varlen_decode=False,
         lora_capture_cases=[0], _capture_descs={}, _candidates={}, _graphs_captured=True,
@@ -222,6 +228,23 @@ class BudgetTensor:
 
 @unittest.skipUnless(SITE, 'Set VLLM_RTX_SPARK_SOURCE_DIR for graph contracts')
 class GraphBudgetTests(unittest.TestCase):
+
+    def test_dual_target_captures_widths_for_both_proposers(self):
+        target = manager(SITE / BUDGET_REL, False, dual_draft=True)
+        draft = manager(SITE / BUDGET_REL, True, dual_draft=True)
+        self.assertEqual({d.uniform_token_count for d in target._capture_descs[Mode.FULL]}, set(range(4, 9)))
+        self.assertEqual({d.uniform_token_count for d in draft._capture_descs[Mode.FULL]}, {8})
+
+    def test_request_costs_add_only_single_request_target_graphs(self):
+        costs = {"2": 52000, "5": 60000, "7": 64000}
+        target = manager(SITE / BUDGET_REL, False, costs=costs)
+        query = manager(SITE / BUDGET_REL, True, costs=costs)
+        for width in (3, 6):
+            desc = target.dispatch(1, width, width)
+            self.assertEqual((desc.cg_mode, desc.num_tokens, desc.num_reqs), (Mode.FULL, width, 1))
+            self.assertFalse(any(d.num_reqs != 1 for d in target._capture_descs[Mode.FULL]
+                                 if d.uniform_token_count == width))
+        self.assertEqual({d.uniform_token_count for d in query._capture_descs[Mode.FULL]}, {8})
 
     def test_target_schedule4and8_query_only8_all_B1to16(self):
         for budget in (3,4):
@@ -371,6 +394,16 @@ class TailContracts(unittest.TestCase):
         self.assertFalse(subject._draft_tail_force_full)
         return result
 
+    def test_graph_and_eager_paths_return_the_neural_proposal_and_restore_tail_state(self):
+        subject = self.owner()
+        for requested in (7, 5):
+            result = self.propose(subject, 1, requested)
+            self.assertEqual(result["effective_steps"], 7)
+        subject.raise_original = True
+        with self.assertRaisesRegex(ValueError, "original failure"):
+            self.propose(subject, 1, 5)
+        self.assertFalse(subject._draft_tail_force_full)
+
     def test_actual_pydantic_tuple_and_raw_schedules_keep_exact_budget(self):
         from pydantic import TypeAdapter
         typed = TypeAdapter(list[tuple[int, int, int]]).validate_python([[1, 7, 7], [8, 16, 4]])
@@ -392,6 +425,59 @@ class TailContracts(unittest.TestCase):
         for name in ("tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size", "prefill_context_parallel_size", "decode_context_parallel_size"):
             subject = self.owner(); setattr(subject.vllm_config.parallel_config, name, 2)
             self.assertEqual(subject._draft_tail_active_steps(16), 7)
+
+    def test_opted_in_exact_single_request_prefix(self):
+        for width in range(1, 8):
+            schedule = [[1, 1, width], [2, 5, 7]]
+            subject = self.owner(schedule, max_num_reqs=5, _scheduled_tail=True)
+            self.assertEqual(self.propose(subject, 1, width)["effective_steps"], width)
+            self.assertFalse(self.propose(subject, 1, width)["forced_full"])
+            self.assertEqual(self.propose(subject, 2, 7)["effective_steps"], 7)
+            self.assertTrue(self.propose(subject, 1, None)["forced_full"])
+            subject.query_cudagraph_manager._graphs_captured = False
+            self.assertEqual(self.propose(subject, 1, width)["effective_steps"], 7)
+
+    def test_zero_budget_skips_retained_prefix(self):
+        subject = self.owner([[1, 5, 0]], max_num_reqs=5, _scheduled_tail=True)
+        self.assertTrue(self.propose(subject, 1, 0)["forced_full"])
+
+    def test_request_local_target_width_keeps_full_captured_query(self):
+        subject = self.owner(_single_verify_widths={3, 7})
+        result = self.propose(subject, 1, 3)
+        self.assertEqual(result["effective_steps"], 7)
+        self.assertFalse(result["kwargs"]["is_profile"])
+        self.assertTrue(self.propose(subject, 1, 5)["forced_full"])
+        self.assertTrue(self.propose(subject, 2, 3)["forced_full"])
+
+    def test_other_trained_geometry_keeps_original_eager_fallback(self):
+        subject = self.owner(num_speculative_steps=15)
+        self.assertTrue(self.propose(subject, 1, 15)["forced_full"])
+
+    def test_native_three_step_draft_uses_only_its_exact_four_row_graph(self):
+        subject = self.owner([[1, 16, 3]], num_speculative_steps=3,
+                             num_query_per_req=4, _scheduled_tail=True)
+        manager = subject.query_cudagraph_manager
+        for batch in range(1, 17):
+            desc = NS(cg_mode="FULL", num_reqs=batch, num_tokens=4 * batch, uniform_token_count=4)
+            def dispatch(num_reqs, num_tokens, *, uniform_token_count, num_active_loras):
+                self.assertEqual((num_reqs, num_tokens, uniform_token_count, num_active_loras),
+                                 (batch, 4 * batch, 4, 0))
+                return desc
+            manager.dispatch = dispatch
+            routed = self.propose(subject, batch, 3)
+            self.assertEqual(routed["effective_steps"], 3)
+            self.assertFalse(routed["kwargs"]["is_profile"])
+            desc.num_reqs += 1
+            self.assertTrue(self.propose(subject, batch, 3)["kwargs"]["is_profile"])
+        desc.num_reqs = 16
+        self.assertTrue(self.propose(subject, 16, 2)["forced_full"])
+        for option in ({"dummy_run": True}, {"is_profile": True}):
+            self.assertTrue(self.propose(subject, 16, 3, **option)["forced_full"])
+        subject._scheduled_tail = False
+        self.assertTrue(self.propose(subject, 16, 3)["forced_full"])
+        subject._scheduled_tail = True
+        subject._speculator_name = "LiLiCorr"
+        self.assertTrue(self.propose(subject, 16, 3)["forced_full"])
 
     def test_padding_none_mode_and_live_budget_mismatch_use_original_eager_full7(self):
         for desc in (NS(cg_mode="FULL", num_reqs=16, num_tokens=128, uniform_token_count=8), NS(cg_mode="NONE", num_reqs=8, num_tokens=64, uniform_token_count=8), NS(cg_mode="FULL", num_reqs=8, num_tokens=64, uniform_token_count=7)):

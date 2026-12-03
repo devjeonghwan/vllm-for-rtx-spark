@@ -232,7 +232,7 @@ class CompilationPolicyTests(unittest.TestCase):
                     queue.join_thread()
 
     def test_source_hooks_precede_upstream_auto_selection_and_worker_class_import(self):
-        source = (ROOT / "patches/vllm/0012-recipe-compilation-policy.patch").read_text(encoding="utf-8")
+        source = (ROOT / "patches/vllm/0002-windows-platform-and-runtime.patch").read_text(encoding="utf-8")
         self.assertIn("prepare_compilation_policy(self)", source)
         self.assertIn("prepare_compilation_policy(vllm_config)", source)
         self.assertLess(source.index("prepare_compilation_policy(self)"),
@@ -240,7 +240,7 @@ class CompilationPolicyTests(unittest.TestCase):
         self.assertLess(source.index("prepare_compilation_policy(vllm_config)"),
                         source.index("from vllm.plugins import load_general_plugins"))
         manifest = json.loads((ROOT / "patches/vllm/manifest.json").read_text(encoding="utf-8"))
-        self.assertIn("0012-recipe-compilation-policy.patch", manifest["patches"])
+        self.assertIn("0002-windows-platform-and-runtime.patch", manifest["patches"])
 
 
 if __name__ == "__main__":
