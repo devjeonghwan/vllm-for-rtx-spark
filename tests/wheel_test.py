@@ -60,10 +60,19 @@ def payload():
     native = {"format_version": 1, "host": "win_arm64", "files": {}}
     for key in wheel_check.NATIVE_REQUIRED:
         name = key + (".cubin" if key == "csf_cubin" else ".dll")
+        if key == "humming":
+            name = "humming/vllm_spark_humming.dll"
         data = elf() if key == "csf_cubin" else pe()
         files[prefix + name] = data
         native["files"][key] = {"file": name, "origin": "CPU fixture"}
     files[prefix + "manifest.json"] = json.dumps(native).encode()
+    humming = {"vllm_spark_humming.dll": hashlib.sha256(pe()).hexdigest()}
+    for kernel in ("out8", "out8_m16", "in4regular", "in4linear", "repack4", "repack8"):
+        name = kernel + ".cubin"
+        cubin = elf() + kernel.encode()
+        files[prefix + "humming/" + name] = cubin
+        humming[name] = hashlib.sha256(cubin).hexdigest()
+    files[prefix + "humming/manifest.json"] = json.dumps(humming).encode()
     prefix = wheel_check.RTX_SPARK + "assets/kernels/"
     kernel = {"schema_version": 1, "target": {"cpu": "win_arm64"}, "files": []}
     for family in ("b12x", "hc", "skinny", "gdn"):
@@ -124,9 +133,22 @@ class WheelTests(unittest.TestCase):
         self.assertEqual(len(report["wheels"]), 1)
         result = report["wheels"][0]
         self.assertEqual(result["distribution"], "vllm")
-        self.assertEqual(result["asset_manifests"], {"native_assets": 9, "kernel_assets": 8})
-        self.assertEqual(sum(item["architecture"] == "ARM64" for item in result["native"]), 16)
-        self.assertEqual(sum(item["architecture"] == "CUDA" for item in result["native"]), 1)
+        self.assertEqual(result["asset_manifests"], {"native_assets": 11, "kernel_assets": 8})
+        self.assertEqual(sum(item["architecture"] == "ARM64" for item in result["native"]), 18)
+        self.assertEqual(sum(item["architecture"] == "CUDA" for item in result["native"]), 7)
+
+    def test_rejects_humming_kernel_hash_mismatch_with_valid_record(self):
+        files = payload()
+        path = wheel_check.RTX_SPARK + "assets/native/humming/"
+        files[path + "repack4.cubin"] = files[path + "repack8.cubin"]
+        with self.assertRaisesRegex(wheel_check.WheelError, "Invalid Humming asset hash: repack4"):
+            wheel_check.validate_wheel(wheel(self.directory, files))
+
+    def test_rejects_malformed_humming_manifest(self):
+        files = payload()
+        files[wheel_check.RTX_SPARK + "assets/native/humming/manifest.json"] = b"[]"
+        with self.assertRaisesRegex(wheel_check.WheelError, "Incomplete Humming launcher"):
+            wheel_check.validate_wheel(wheel(self.directory, files))
 
     def test_rejects_old_two_wheel_invocation(self):
         for paths in ([], ["old-core.whl", "old-runtime.whl"]):

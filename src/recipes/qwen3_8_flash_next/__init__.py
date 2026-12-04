@@ -12,6 +12,7 @@ from threading import Lock
 from ...optimizations import Option, resolve_options, validate_options
 from ...optimizations.backends import CUTE_MODE, CSF_BACKEND
 from ...optimizations.compilation import BREAKABLE_CUDAGRAPH
+from .kernel_options import OPTIONS as KERNEL_OPTIONS, normalize_options
 
 ARCHITECTURES = ("Qwen4ExpForConditionalGeneration",)
 # vLLM already supplies this architecture; do not replace its model class.
@@ -28,8 +29,8 @@ def matches(arguments):
     return "qwen3.8-flash-next-fp4-local" in get_adapter().model_name(arguments).lower()
 
 
-def _validate_options(options):
-    resolved = resolve_options(options, OPTIONS)
+def _validate_options(options, arguments=None):
+    resolved = normalize_options(arguments, resolve_options(options, OPTIONS))
     validate_options(None, resolved, OPTIONS)
     if "dflash2_verify_cost_us" in resolved:
         from .verification_budget import parse_costs
@@ -43,6 +44,8 @@ def _validate_options(options):
         raise ValueError("dflash2_native_batch_queries requires dflash2_scheduled_tail")
     if resolved["dflash2_greedy_deep_c16"] and not resolved["dflash2_native_batch_queries"]:
         raise ValueError("DFlash2 16-request verification requires dflash2_native_batch_queries")
+    if resolved["dflash2_adaptive_greedy_batches"] and not resolved["dflash2_native_batch_queries"]:
+        raise ValueError("dflash2_adaptive_greedy_batches requires dflash2_native_batch_queries")
     if resolved["dflash2_fp8_batched_queries"] and not resolved["dflash2_fp8_linears"]:
         raise ValueError("dflash2_fp8_batched_queries requires dflash2_fp8_linears")
     if "dflash2_selector_top_k" in resolved and resolved["dflash2_selector_top_k"] not in (16, 32):
@@ -255,14 +258,14 @@ OPTIONS = (
     Option("dflash2_scheduled_tail", bool, False),
     Option("dflash2_native_batch_queries", bool, False),
     Option("dflash2_greedy_deep_c16", bool, False),
+    Option("dflash2_adaptive_greedy_batches", bool, False),
     Option("short_prefill_burst", bool, False),
     Option("parallel_chat_tokenization", bool, False),
     Option("dflash2_verify_cost_us", dict),
     Option("dflash2_confidence_budget", bool, False),
     Option("target_lossless_bf16_head", bool, False),
     Option("target_masked_bf16_head", bool, False),
-    Option("target_mxfp8_marlin_out", bool, False),
-    Option("target_nvfp4_attn_in", bool, False),
+    *KERNEL_OPTIONS,
     Option("gdn_single_request_commit", bool, False),
     Option("gdn_defer_inplace_commit", bool, False),
 )
@@ -297,13 +300,14 @@ def _prepare_environment():
 
 def prepare(args, options):
     """Prepare Qwen's environment before declared optimization callbacks run."""
-    options = _validate_options(options)
+    options = _validate_options(options, args)
     _validate_draft_depths(args, options)
     from ...runtime.bootstrap import initialize
     from ...runtime.vllm import get_adapter
 
     initialize()
     _prepare_environment()
+    args.additional_config = dict(getattr(args, "additional_config", None) or {}, rtx_spark=options)
     if "draft_min_depth" in options or "draft_max_depth" in options:
         _configure_draft_depths(options)
         if hasattr(args, "_rtx_spark_config_sources"):
@@ -335,11 +339,12 @@ def _validate_dflash_config(config, enabled, name):
 
 
 def validate(config, options):
-    resolved = _validate_options(options)
+    resolved = _validate_options(options, config)
     _validate_draft_depths(config, resolved)
     speculative = getattr(config, "speculative_config", None)
-    if resolved["dflash2_greedy_deep_c16"]:
-        _validate_dflash_config(config, True, "DFlash2 16-request verification")
+    adaptive_batches = resolved["dflash2_adaptive_greedy_batches"]
+    if resolved["dflash2_greedy_deep_c16"] or adaptive_batches:
+        _validate_dflash_config(config, True, "DFlash2 greedy batch verification")
         schedule = speculative.num_speculative_tokens_per_batch_size or ()
         if (not config.use_v2_model_runner or config.parallel_config.use_ubatching
                 or config.scheduler_config.max_num_seqs != 16 or speculative.num_speculative_tokens != 7
@@ -347,6 +352,10 @@ def validate(config, options):
                 or not any(start <= 16 <= end and width == 3 for start, end, width in schedule)):
             raise ValueError("DFlash2 16-request verification requires V2, 16 slots, native K7/K3 "
                              "and fixed query graphs without microbatching or LoRA")
+        if adaptive_batches and (not config.compilation_config.cudagraph_mode.has_full_cudagraphs()
+                or any(not any(start <= n <= end and width == 7 for start, end, width in schedule)
+                       for n in range(2, 8))):
+            raise ValueError("dflash2_adaptive_greedy_batches requires full decode graphs and K7 for batches 2–7")
     costs = resolved.get("dflash2_verify_cost_us")
     if costs:
         _validate_dflash_config(config, True, "dflash2_verify_cost_us")
@@ -356,16 +365,6 @@ def validate(config, options):
         schedule = speculative.num_speculative_tokens_per_batch_size
         if any(width != 7 for start, end, width in schedule if start <= 1 <= end):
             raise ValueError("dflash2_verify_cost_us requires single-stream width 7 in the base schedule")
-    worker_options = ("dflash2_scheduled_tail",
-                      "target_mxfp8_marlin_out", "target_nvfp4_attn_in", "target_lossless_bf16_head",
-                      "gdn_single_request_commit", "gdn_defer_inplace_commit")
-    if (costs or resolved.get("dflash2_selector_top_k") or resolved["dflash2_json_draft"]
-            or resolved.get("dflash2_sampled_c1_query_cost_us")
-            or any(resolved[key] for key in worker_options)):
-        # Workers also accept serialized VllmConfig from callers that didn't
-        # run the HEAD2 projection, including nested optimizations with HEAD2 off.
-        additional = getattr(config, "additional_config", None) or {}
-        config.additional_config = dict(additional, rtx_spark=resolved)
     _validate_dflash_config(config, resolved["dflash2_fp8_linears"], "dflash2_fp8_linears")
     for key in ("dflash2_selector_top_k", "dflash2_json_draft", "dflash2_sampled_c1_query_cost_us"):
         if resolved.get(key):
@@ -375,6 +374,9 @@ def validate(config, options):
 
         if get_adapter().tensor_parallel_size(config) != 1:
             raise NotImplementedError("Qwen3.8 on RTX Spark is currently tested with TP1")
+    # VllmConfig can also arrive from callers that never prepared EngineArgs.
+    additional = getattr(config, "additional_config", None) or {}
+    config.additional_config = dict(additional, rtx_spark=resolved)
 
 
 class TargetAndDraftOverrides:

@@ -13,6 +13,16 @@ class ModelIntegration:
     options: tuple = ()
     architectures: tuple[str, ...] = ()
     model_classes: dict[str, str] = field(default_factory=dict)
+    normalize_options: Callable | None = None
+
+    def resolve_options(self, arguments, supplied):
+        from ..optimizations import resolve_options, validate_options
+
+        resolved = resolve_options(supplied, self.options)
+        if self.normalize_options is not None:
+            resolved = self.normalize_options(arguments, resolved)
+        validate_options(arguments, resolved, self.options)
+        return resolved
 
 
 _MODELS = {}
@@ -55,7 +65,8 @@ def _load(name):
         integration = ModelIntegration(module.prepare, module.validate, getattr(module, "matches", None),
                                        tuple(getattr(module, "OPTIONS", ())),
                                        tuple(getattr(module, "ARCHITECTURES", ())),
-                                       dict(getattr(module, "MODEL_CLASSES", {})))
+                                       dict(getattr(module, "MODEL_CLASSES", {})),
+                                       getattr(module, "normalize_options", None))
         _MODELS[name] = integration
     return integration
 

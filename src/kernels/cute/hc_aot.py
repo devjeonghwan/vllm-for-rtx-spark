@@ -10,6 +10,10 @@ from pathlib import Path
 import platform
 from . import assets
 
+# The SM121 kernel has a dynamic row count. At eight rows a 16-column tile
+# uses the same split-K reduction as the original 8-column dispatch.
+MMA_EIGHT_ROWS = ("mma", 6, 5, 16)
+
 _metadata_cache = None
 _kernels = {}
 
@@ -80,8 +84,9 @@ class OriginalHcKernel:
                     C.c_int32(n), stream)
         else:
             low, high = self.variant["M_range"]
-            if not low <= m <= high or n_dim is not None:
-                raise RuntimeError("Original HC MMA dispatch range changed")
+            tuned = m == 8 and tuple(self.variant["original_dispatch_key"]) == MMA_EIGHT_ROWS
+            if not (low <= m <= high or tuned) or n_dim is not None:
+                raise RuntimeError("Unsupported HC MMA row count or dimensions")
             args = tuple(Tensor2Stride(t.data_ptr(), (C.c_int32 * 2)(*t.shape), (C.c_int64 * 1)(t.stride(0))) for t in (a, b, c)) + (stream,)
         # The original generated host code owns TMA/PDL/grid/block/shared/args.
         # CUDA copies the CPU argument values before this synchronous API returns.

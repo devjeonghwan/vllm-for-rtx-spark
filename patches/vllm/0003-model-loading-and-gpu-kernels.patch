@@ -1107,15 +1107,16 @@ index 85a382c5ec678760f544707c4e41aaca92654479..07ab81bb653e432084b9265bd8d59469
 +        pk, _ = _mbx_ple_rows(layer, input_.reshape(-1))
 +        return pk.view(torch.float8_e4m3fn).view(*shape, -1)
 diff --git a/vllm/models/qwen4_exp/nvidia/hyperconnection.py b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
-index dcf8daa956ae57e0278200902e19dc21c3c4e927..54b0d1b5618bc10db1ce9797c460ab41463f21dd 100644
+index dcf8daa956ae57e0278200902e19dc21c3c4e927..cba702a5312e97335096dcce556484d5d0c79caf 100644
 --- a/vllm/models/qwen4_exp/nvidia/hyperconnection.py
 +++ b/vllm/models/qwen4_exp/nvidia/hyperconnection.py
-@@ -32,12 +32,16 @@ from vllm.model_executor.layers.linear import (
+@@ -32,12 +32,17 @@ from vllm.model_executor.layers.linear import (
  )
  from vllm.model_executor.models.utils import maybe_prefix
  from vllm.platforms import current_platform
 +from vllm.utils.import_utils import has_cutedsl
 +from vllm._rtx_spark.kernels.hc_upmix import hc_upmix_or_original
++from vllm._rtx_spark.optimizations import current_kernel_option
  
  from ..common.hyperconnection import (
      GroupedGemmaRMSNorm,
@@ -1128,7 +1129,7 @@ index dcf8daa956ae57e0278200902e19dc21c3c4e927..54b0d1b5618bc10db1ce9797c460ab41
  from .ops.hc import (
      grouped_gemma_rmsnorm,
      hc_combine,
-@@ -71,6 +75,7 @@ class GatedResidual(nn.Module):
+@@ -71,6 +76,7 @@ class GatedResidual(nn.Module):
          config: HyperConnectionConfig,
          use_combine: bool = True,
          prefix: str = "",
@@ -1136,7 +1137,15 @@ index dcf8daa956ae57e0278200902e19dc21c3c4e927..54b0d1b5618bc10db1ce9797c460ab41
      ) -> None:
          super().__init__()
          self.config = config
-@@ -110,7 +115,8 @@ class GatedResidual(nn.Module):
+@@ -78,6 +84,7 @@ class GatedResidual(nn.Module):
+         self.hc_count = config.hc_count
+         self.hidden_size = config.hidden_size
+         self.use_combine = use_combine
++        self._hc_down_silu_tile16 = current_kernel_option("hc_down_silu_tile", 8) == 16
+ 
+         norm_size = (
+             self.hyper_hidden_size if config.hc_per_branch_norm else config.hidden_size
+@@ -110,7 +117,8 @@ class GatedResidual(nn.Module):
              )
              weight = self.input_mix_weight_down_block_inject.weight
              self._use_hc_down_silu = (
@@ -1146,7 +1155,7 @@ index dcf8daa956ae57e0278200902e19dc21c3c4e927..54b0d1b5618bc10db1ce9797c460ab41
                  and weight.dtype == torch.bfloat16
                  and current_platform.has_device_capability(90)
              )
-@@ -129,7 +135,7 @@ class GatedResidual(nn.Module):
+@@ -129,7 +137,7 @@ class GatedResidual(nn.Module):
              self.hyper_hidden_size,
              bias=False,
              params_dtype=config.params_dtype,
@@ -1155,7 +1164,15 @@ index dcf8daa956ae57e0278200902e19dc21c3c4e927..54b0d1b5618bc10db1ce9797c460ab41
              prefix=maybe_prefix(prefix, "input_mix_weight_up"),
              return_bias=False,
          )
-@@ -169,8 +175,9 @@ class GatedResidual(nn.Module):
+@@ -152,6 +160,7 @@ class GatedResidual(nn.Module):
+                 self.input_mix_weight_down_block_inject.weight,
+                 self.lora_rank,
+                 self.hc_count,
++                tile16=self._hc_down_silu_tile16,
+             )
+         down_and_injection = self.input_mix_weight_down_block_inject(xn)
+         split_sizes = [self.lora_rank, self.hc_count, self.pad_size]
+@@ -169,8 +178,9 @@ class GatedResidual(nn.Module):
          )
  
          lora, injection = self._down_and_inject(xn)
@@ -1167,7 +1184,7 @@ index dcf8daa956ae57e0278200902e19dc21c3c4e927..54b0d1b5618bc10db1ce9797c460ab41
  
          return hidden_states, block_input, injection
  
-@@ -197,8 +204,9 @@ class GatedResidual(nn.Module):
+@@ -197,8 +207,9 @@ class GatedResidual(nn.Module):
          )
  
          lora, injection = self._down_and_inject(xn)
@@ -1704,22 +1721,53 @@ index 794eea87a6204b98d581f7f3aaedcee49892266e..32e527f45977d6588599db032494871e
 +
 +from ..common.ngram_embedding import _mbx_pa_start_eager  # noqa: E402  MBX 21
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py b/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
-index 2495d8c09f4be9e221b786b50740bbe589c811b1..9cbea0d957119b1222913e11417acbb7a71df1de 100644
+index 2495d8c09f4be9e221b786b50740bbe589c811b1..9be1c5aa1135771c1acece8d67d6100aa7428808 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
-@@ -19,7 +19,11 @@ from typing import Any, Literal
+@@ -19,7 +19,13 @@ from typing import Any, Literal
  
  import torch
  
++from hc_aot import MMA_EIGHT_ROWS
 +from hc_aot import available as has_windows_hc_aot
 +from hc_aot import get_kernel as get_windows_hc_aot_kernel
 +
++from vllm._rtx_spark.optimizations import current_kernel_option
  from vllm.platforms import current_platform
 +from vllm.utils.import_utils import has_cutedsl
  
  logger = logging.getLogger(__name__)
  
-@@ -60,6 +64,12 @@ class HcDownSiluGemm:
+@@ -41,12 +47,19 @@ class HcDownSiluGemm:
+     """Dispatch/compile cache for the fused mHC down+SiLU GEMM."""
+ 
+     def __init__(
+-        self, rank: int, hc: int, k: int, *, prefetch_pdl_weights: bool = False
++        self,
++        rank: int,
++        hc: int,
++        k: int,
++        *,
++        prefetch_pdl_weights: bool = False,
++        tile16: bool = False,
+     ) -> None:
+         self.rank = rank
+         self.hc = hc
+         self.k = k
+         self._prefetch_pdl_weights = prefetch_pdl_weights
++        self._tile16 = tile16
+         self._compiled: dict[CompileKey, Any] = {}
+         self._warmup_m: set[int] = set()
+         self._warmup_registered = False
+@@ -54,12 +67,20 @@ class HcDownSiluGemm:
+     def dispatch(self, m: int) -> CompileKey:
+         if m <= 4 or self.k < 2048:
+             return ("fma", m, self.k, 128)
++        if m == 8 and self._tile16 and has_windows_hc_aot():
++            return MMA_EIGHT_ROWS
+         return ("mma", *_SM100F_TUNED_SPLITK[m])
+ 
+     def compile(self, compile_key: CompileKey) -> None:
          if compile_key in self._compiled:
              return
  
@@ -1732,7 +1780,47 @@ index 2495d8c09f4be9e221b786b50740bbe589c811b1..9cbea0d957119b1222913e11417acbb7
          import cutlass.cute as cute
          from cutlass import BFloat16
          from quack.compile_utils import make_fake_tensor
-@@ -209,7 +219,7 @@ def request_hc_down_silu_warmup(
+@@ -135,6 +156,7 @@ class HcDownSiluGemm:
+                     self.hc,
+                     self.k,
+                     self._prefetch_pdl_weights,
++                    self._tile16,
+                     compile_key,
+                 ),
+                 compile=partial(self.compile, compile_key),
+@@ -168,9 +190,11 @@ class HcDownSiluGemm:
+ 
+ @lru_cache
+ def _get_kernel(
+-    rank: int, hc: int, k: int, prefetch_pdl_weights: bool = False
++    rank: int, hc: int, k: int, prefetch_pdl_weights: bool = False, tile16: bool = False
+ ) -> HcDownSiluGemm:
+-    return HcDownSiluGemm(rank, hc, k, prefetch_pdl_weights=prefetch_pdl_weights)
++    return HcDownSiluGemm(
++        rank, hc, k, prefetch_pdl_weights=prefetch_pdl_weights, tile16=tile16
++    )
+ 
+ 
+ def hc_down_silu(
+@@ -178,6 +202,8 @@ def hc_down_silu(
+     weight: torch.Tensor,
+     rank: int,
+     hc: int,
++    *,
++    tile16: bool = False,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Fused Qwen4Exp HC down projection + SiLU.
+ 
+@@ -191,7 +217,7 @@ def hc_down_silu(
+         LoRA activations [M, rank] and injection logits [M, hc].
+ 
+     """
+-    kernel = _get_kernel(rank, hc, weight.shape[1], x.shape[0] == 1)
++    kernel = _get_kernel(rank, hc, weight.shape[1], x.shape[0] == 1, tile16)
+     output = kernel(x, weight)
+     return output[:, :rank], output[:, rank : rank + hc]
+ 
+@@ -209,12 +235,13 @@ def request_hc_down_silu_warmup(
          k: Input feature size.
  
      """
@@ -1741,6 +1829,14 @@ index 2495d8c09f4be9e221b786b50740bbe589c811b1..9cbea0d957119b1222913e11417acbb7
          return
      m_set = {int(m) for m in m_values if 1 <= m <= MAX_FUSED_M}
      # M=1 dispatches to the weight-prefetching PDL variant.
+-    _get_kernel(rank, hc, k, True).request_warmup(m_set & {1})
+-    _get_kernel(rank, hc, k).request_warmup(m_set - {1})
++    tile16 = current_kernel_option("hc_down_silu_tile", 8) == 16
++    _get_kernel(rank, hc, k, True, tile16).request_warmup(m_set & {1})
++    _get_kernel(rank, hc, k, False, tile16).request_warmup(m_set - {1})
+ 
+ 
+ __all__ = [
 diff --git a/vllm/models/qwen4_exp/nvidia/ple_layer.py b/vllm/models/qwen4_exp/nvidia/ple_layer.py
 index a595dba18d47d673913cfdd8161f05dbbd15ed09..76a321c004df933edc53400e78ed07bd79da047e 100644
 --- a/vllm/models/qwen4_exp/nvidia/ple_layer.py
@@ -1882,3 +1978,328 @@ index 144895ab1b8e8eb96663614e584a53080d5de3f6..c54c5af2795555f57e61ba758289fb4a
  def _get_submodule(module_name: str) -> ModuleType | None:
      return _B12X_SUBMODULES.get(module_name)
  
+diff --git a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+index cfd78de28dd13fb08ec4ec376a39c0fdadb69170..b90c851d15011a127a134abbf73144c420069d34 100644
+--- a/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
++++ b/vllm/model_executor/layers/fused_moe/experts/marlin_moe.py
+@@ -8,6 +8,7 @@ from collections.abc import Callable
+ import torch
+ 
+ import vllm._custom_ops as ops
++from vllm._rtx_spark.optimizations import current_kernel_option
+ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+ from vllm.model_executor.layers.fused_moe.activation import (
+     ApplyMoEActivationConfig,
+@@ -89,6 +90,7 @@ def _fused_marlin_moe(
+     output: torch.Tensor | None = None,
+     input_dtype: torch.dtype | None = None,
+     activation_config: ApplyMoEActivationConfig | None = None,
++    direct_plan=None,
+ ) -> torch.Tensor:
+     assert hidden_states.ndim == 2
+     M, K = hidden_states.size()
+@@ -119,104 +121,114 @@ def _fused_marlin_moe(
+ 
+     intermediate_cache2 = _resize_cache(intermediate_cache2, (M * num_topk, N))
+ 
+-    a_scales1 = None
+-    gate_up_input = hidden_states
+-    if input_dtype == torch.int8:
+-        gate_up_input, a_scales1 = marlin_quant_input(hidden_states, input_dtype)
+-        if input_global_scale1 is not None:
+-            a_scales1 = a_scales1 * input_global_scale1
+-    elif input_dtype == torch.float8_e4m3fn:
+-        gate_up_input, a_scales1 = marlin_quant_input(hidden_states, input_dtype)
+-
+-    intermediate_cache1 = ops.moe_wna16_marlin_gemm(
+-        gate_up_input,
+-        intermediate_cache1,
+-        w1,
+-        bias1,
+-        w1_scale,
+-        a_scales1,
+-        global_scale1,
+-        w1_zeros,
+-        workspace,
+-        sorted_token_ids,
+-        expert_ids,
+-        num_tokens_post_padded,
+-        topk_weights,
+-        moe_block_size=block_size_m,
+-        top_k=num_topk,
+-        mul_topk_weights=apply_router_weight_on_input,
+-        b_q_type=quant_type,
+-        size_m=M,
+-        size_n=w13_num_shards * N,
+-        size_k=K,
+-        use_atomic_add=False,
+-        use_fp32_reduce=True,
+-        is_zp_float=False,
+-    )
+-    activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
+-    if activation_func is None:
+-        config = (
+-            ApplyMoEActivationConfig()
+-            if activation_config is None
+-            else activation_config
+-        )
+-        apply_moe_activation(
+-            activation,
+-            intermediate_cache2,
+-            activation_input,
+-            activation_config=config,
+-            topk_ids=topk_ids,
+-            expert_map=expert_map,
+-        )
++    if direct_plan and direct_plan[0]:
++        from vllm._rtx_spark.kernels.csf.verify_moe import launch
++        launch(direct_plan[0], hidden_states, w1, w1_scale, global_scale1, sorted_token_ids,
++               expert_ids, num_tokens_post_padded, topk_weights, intermediate_cache2, num_topk)
+     else:
+-        activation_func(
+-            activation,
+-            intermediate_cache2,
+-            activation_input,
+-            topk_ids=topk_ids,
+-            expert_map=expert_map,
++        a_scales1 = None
++        gate_up_input = hidden_states
++        if input_dtype == torch.int8:
++            gate_up_input, a_scales1 = marlin_quant_input(hidden_states, input_dtype)
++            if input_global_scale1 is not None:
++                a_scales1 = a_scales1 * input_global_scale1
++        elif input_dtype == torch.float8_e4m3fn:
++            gate_up_input, a_scales1 = marlin_quant_input(hidden_states, input_dtype)
++
++        intermediate_cache1 = ops.moe_wna16_marlin_gemm(
++            gate_up_input,
++            intermediate_cache1,
++            w1,
++            bias1,
++            w1_scale,
++            a_scales1,
++            global_scale1,
++            w1_zeros,
++            workspace,
++            sorted_token_ids,
++            expert_ids,
++            num_tokens_post_padded,
++            topk_weights,
++            moe_block_size=block_size_m,
++            top_k=num_topk,
++            mul_topk_weights=apply_router_weight_on_input,
++            b_q_type=quant_type,
++            size_m=M,
++            size_n=w13_num_shards * N,
++            size_k=K,
++            use_atomic_add=False,
++            use_fp32_reduce=True,
++            is_zp_float=False,
+         )
++        activation_input = intermediate_cache1.view(-1, w13_num_shards * N)
++        if activation_func is None:
++            config = (
++                ApplyMoEActivationConfig()
++                if activation_config is None
++                else activation_config
++            )
++            apply_moe_activation(
++                activation,
++                intermediate_cache2,
++                activation_input,
++                activation_config=config,
++                topk_ids=topk_ids,
++                expert_map=expert_map,
++            )
++        else:
++            activation_func(
++                activation,
++                intermediate_cache2,
++                activation_input,
++                topk_ids=topk_ids,
++                expert_map=expert_map,
++            )
+ 
+     if output is None:
+         output = intermediate_cache3
+ 
+-    a_scales2 = None
+-    if input_dtype == torch.int8:
+-        intermediate_cache2, a_scales2 = marlin_quant_input(
+-            intermediate_cache2, input_dtype
+-        )
+-        if input_global_scale2 is not None:
+-            a_scales2 = a_scales2 * input_global_scale2
+-    elif input_dtype == torch.float8_e4m3fn:
+-        intermediate_cache2, a_scales2 = marlin_quant_input(
+-            intermediate_cache2, input_dtype
+-        )
++    if direct_plan and direct_plan[1]:
++        from vllm._rtx_spark.kernels.csf.verify_moe import launch
++        launch(direct_plan[1], intermediate_cache2, w2, w2_scale, global_scale2, sorted_token_ids,
++               expert_ids, num_tokens_post_padded, topk_weights, output, 1)
++    else:
++        a_scales2 = None
++        if input_dtype == torch.int8:
++            intermediate_cache2, a_scales2 = marlin_quant_input(
++                intermediate_cache2, input_dtype
++            )
++            if input_global_scale2 is not None:
++                a_scales2 = a_scales2 * input_global_scale2
++        elif input_dtype == torch.float8_e4m3fn:
++            intermediate_cache2, a_scales2 = marlin_quant_input(
++                intermediate_cache2, input_dtype
++            )
+ 
+-    output = ops.moe_wna16_marlin_gemm(
+-        intermediate_cache2,
+-        output,
+-        w2,
+-        bias2,
+-        w2_scale,
+-        a_scales2,
+-        global_scale2,
+-        w2_zeros,
+-        workspace,
+-        sorted_token_ids,
+-        expert_ids,
+-        num_tokens_post_padded,
+-        topk_weights,
+-        moe_block_size=block_size_m,
+-        top_k=1,
+-        mul_topk_weights=not apply_router_weight_on_input,
+-        b_q_type=quant_type,
+-        size_m=M * num_topk,
+-        size_n=K,
+-        size_k=N,
+-        use_atomic_add=False,
+-        use_fp32_reduce=True,
+-        is_zp_float=False,
+-    )
++        output = ops.moe_wna16_marlin_gemm(
++            intermediate_cache2,
++            output,
++            w2,
++            bias2,
++            w2_scale,
++            a_scales2,
++            global_scale2,
++            w2_zeros,
++            workspace,
++            sorted_token_ids,
++            expert_ids,
++            num_tokens_post_padded,
++            topk_weights,
++            moe_block_size=block_size_m,
++            top_k=1,
++            mul_topk_weights=not apply_router_weight_on_input,
++            b_q_type=quant_type,
++            size_m=M * num_topk,
++            size_n=K,
++            size_k=N,
++            use_atomic_add=False,
++            use_fp32_reduce=True,
++            is_zp_float=False,
++        )
+ 
+     return output
+ 
+@@ -250,6 +262,7 @@ def fused_marlin_moe(
+     output: torch.Tensor | None = None,
+     input_dtype: torch.dtype | None = None,
+     activation_config: ApplyMoEActivationConfig | None = None,
++    csf_moe_verify: bool = False,
+ ) -> torch.Tensor:
+     """This function computes a Mixture of Experts (MoE) layer using two sets of
+     weights, w1 and w2, and top-k gating mechanism.
+@@ -346,16 +359,59 @@ def fused_marlin_moe(
+     if input_dtype is not None and input_dtype.itemsize == 1:
+         block_size_m = max(block_size_m, 16)
+ 
+-    sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
+-        topk_ids,
+-        block_size_m,
+-        global_num_experts,
+-        expert_map,
+-        ignore_invalid_experts=True,
+-    )
++    direct_plan = None
++    short_alignment = False
++    if csf_moe_verify:
++        from vllm._rtx_spark.kernels.csf import verify_moe
++    if (
++        csf_moe_verify
++        and getattr(w1_scale, "_mbx_csf", None) is not None
++        and expert_map is None
++        and block_size_m == 8
++        and global_num_experts == 512
++        and verify_moe.supports_routes(topk_ids.shape)
++        and topk_ids.is_cuda
++        and topk_ids.dtype == torch.int32
++        and topk_ids.is_contiguous()
++    ):
++        if (quant_type_id == 562949953487106 and input_dtype in (None, torch.bfloat16)
++                and not apply_router_weight_on_input and bias1 is None and bias2 is None
++                and w1_zeros is None and w2_zeros is None and activation.is_gated
++                and all(cache is None or (cache.device == hidden_states.device
++                        and cache.dtype == torch.bfloat16 and cache.is_contiguous())
++                        for cache in (intermediate_cache13, intermediate_cache2))):
++            standard_activation = activation_func is None or (
++                getattr(activation_func, "__func__", None) is mk.FusedMoEExpertsModular.activation)
++            gate_supported = (standard_activation and activation == MoEActivation.SILU
++                              and activation_config in (None, ApplyMoEActivationConfig()))
++            choice = verify_moe.select(hidden_states, w1, w2, w1_scale, w2_scale, global_scale1,
++                                       global_scale2, topk_ids, topk_weights, gate_supported)
++            direct_plan = verify_moe.bind(choice, hidden_states.device)
++        if topk_ids.shape[0] in (4, 8):
++            short_alignment = True
++        elif direct_plan and all(direct_plan):
++            short_alignment = topk_ids.shape[0] <= 16
++        else:
++            # Preserve the original Marlin path when either projection is unavailable.
++            direct_plan = None
++    if short_alignment:
++        from vllm._rtx_spark.kernels.csf.route_alignment import align_short_routes
++
++        sorted_token_ids, expert_ids, num_tokens_post_padded = align_short_routes(
++            topk_ids, block_size_m, global_num_experts
++        )
++    else:
++        sorted_token_ids, expert_ids, num_tokens_post_padded = moe_align_block_size(
++            topk_ids,
++            block_size_m,
++            global_num_experts,
++            expert_map,
++            ignore_invalid_experts=True,
++        )
+ 
+     assert activation is not None
+     moe_output = _fused_marlin_moe(
++        direct_plan=direct_plan,
+         hidden_states=hidden_states,
+         w1=w1,
+         w2=w2,
+@@ -575,6 +631,7 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
+             or quant_config.use_fp8_w8a16
+         ), "Supports only {mxfp,nvfp,int}4_w4a16, int8_w8a16 or fp8_w8a16"
+         self.input_dtype = get_marlin_input_dtype()
++        self._csf_moe_verify = current_kernel_option("moe_verify_backend", "inherit") == "csf"
+ 
+         super().__init__(
+             moe_config=moe_config,
+@@ -760,6 +817,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
+                 activation=activation,
+                 activation_func=self.activation,
+                 activation_config=self.activation_config,
++                csf_moe_verify=self._csf_moe_verify,
+                 moe_sum=self.moe_sum,
+                 expert_map=expert_map,
+                 output=output,
+@@ -872,6 +930,7 @@ class MarlinExperts(LoRAExpertsMixin, MarlinExpertsBase):
+             activation=activation,
+             activation_func=activation_with_lora,
+             activation_config=self.activation_config,
++            csf_moe_verify=self._csf_moe_verify,
+             moe_sum=moe_sum_with_lora,
+             expert_map=expert_map,
+             output=output,

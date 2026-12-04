@@ -56,6 +56,20 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(profile["prefix-match-unit"], 16)
         self.assertEqual(profile["speculative-config"]["revision"], "a22a1744e85c17364dcc54a6a420af7135d4c7f6")
         self.assertEqual(profile["speculative-config"]["method"], "dflash")
+        self.assertEqual(profile["model-loader-extra-config"], {"enable_multithread_load": True, "num_threads": 4})
+
+    def test_dflash2_performance_uses_the_selected_kernels_and_greedy_batch_policy(self):
+        default = yaml.safe_load((QWEN / "gpu-96gb-dflash2-mtp.yaml").read_bytes())
+        performance = yaml.safe_load((QWEN / "gpu-96gb-dflash2-mtp-performance.yaml").read_bytes())
+        options = default["additional-config"]["rtx_spark"]["optimizations"]
+        self.assertEqual(options, {
+            "target_attention_projections": {"input": "nvfp4", "output": "mxfp8", "backend": "marlin"},
+        })
+        options["target_attention_projections"]["backend"] = "humming"
+        options["moe_verify_backend"] = "csf"
+        options["hc_down_silu_tile"] = 16
+        options["dflash2_adaptive_greedy_batches"] = True
+        self.assertEqual(performance, default)
 
     def test_fast_mtp_uses_the_measured_standalone_profile(self):
         common = yaml.safe_load((QWEN / "gpu-96gb-fast-mtp.yaml").read_bytes())
@@ -63,6 +77,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(common["kv-cache-dtype-skip-layers"], ["48"])
         expected = {
             "load-format": "mbx",
+            "model-loader-extra-config": {"enable_multithread_load": True, "num_threads": 4},
             "distributed-executor-backend": "mp",
             "gpu-memory-utilization": 0.88,
             "kv-cache-dtype": "fp8",

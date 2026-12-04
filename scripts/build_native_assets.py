@@ -115,7 +115,7 @@ def build(args):
 
     produced = {}
     chosen = set(args.components.split(","))
-    unknown = chosen - {"ple", "depth", "csf", "csf_decode", "sampling", "hc_upmix", "lossless_head", "head_fingerprint", "tiktoken", "llguidance"}
+    unknown = chosen - {"ple", "depth", "csf", "csf_decode", "csf_verify", "humming", "sampling", "hc_upmix", "lossless_head", "head_fingerprint", "tiktoken", "llguidance"}
     if unknown:
         raise ValueError("Unknown components: " + ",".join(sorted(unknown)))
     for component, source, file, key in (
@@ -138,6 +138,21 @@ def build(args):
         run(command, key)
         produced[key] = destination
     cuda = args.cuda_root.resolve()
+    if "csf_verify" in chosen:
+        source = ROOT / "src/kernels/csf"
+        cubin = output / "csf-verify.sm121a.cubin"
+        run([cuda / "bin/nvcc.exe", "-cubin", "-std=c++17", "-arch=sm_121a",
+             "-ccbin", Path(compiler).parent, "-o", cubin, source / "verify_moe.cu"], "csf-verify-device")
+        code = cubin.read_bytes()
+        (output / "csf_verify_code.inc").write_text(
+            "\n".join(",".join(str(byte) for byte in code[i:i+32]) + ","
+                      for i in range(0, len(code), 32)), encoding="ascii")
+        dll = output / "rtx_csf_verify.dll"
+        run([compiler, "/nologo", "/LD", "/O2", "/EHsc", "/std:c++17", "/Brepro",
+             "/I" + str(cuda / "include"), "/I" + str(output), source / "verify_moe_host.cpp",
+             "/link", "/MACHINE:ARM64", "/INCREMENTAL:NO", "/Brepro", "/OUT:" + str(dll),
+             "/LIBPATH:" + str(cuda / "lib/arm64"), "cuda.lib"], "csf-verify-host")
+        produced["csf_verify"] = dll
     for component, relative, target, extra_flags, prefix in (
         ("hc_upmix", "hc_upmix/native/hc_upmix.cu", "compute_121,code=sm_121", ["-use_fast_math"], "rtx_hc_upmix"),
         ("lossless_head", "lossless_head/lossless_bf16_head.cu", "compute_121a,code=sm_121a", [], "rtx_lossless_head"),
@@ -205,6 +220,13 @@ def build(args):
     for name, path in produced.items():
         native_pe(path)
         receipt["files"][name] = {"file": path.name, "path": str(path), "sha256": sha(path), "bytes": path.stat().st_size}
+    if "humming" in chosen:
+        upstream = _DEPENDENCIES["prepare_source"]("humming")
+        humming = output / "humming"
+        run([sys.executable, ROOT / "scripts/build_humming.py", "--upstream", upstream,
+             "--cuda-root", cuda, "--output", humming], "humming")
+        native_pe(humming / "vllm_spark_humming.dll")
+        receipt["humming"] = json.loads((humming / "manifest.json").read_bytes())
     if "tiktoken" in chosen:
         if not shutil.which("cargo"):
             raise RuntimeError("Install native ARM64 Rust/Cargo to build tiktoken")
@@ -259,6 +281,8 @@ def build(args):
     if args.install:
         target = ROOT / "assets/native"
         manifest = json.loads((target / "manifest.json").read_text(encoding="utf-8"))
+        if "humming" in chosen:
+            shutil.copytree(output / "humming", target / "humming", dirs_exist_ok=True)
         for name, path in produced.items():
             shutil.copyfile(path, target / path.name)
             manifest["files"][name].pop("sha256", None)
@@ -273,7 +297,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cuda-root", type=Path, default=Path(os.environ.get("CUDA_PATH", "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.4")))
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--components", default="ple,depth,csf,csf_decode,sampling,hc_upmix,lossless_head,head_fingerprint,tiktoken,llguidance")
+    parser.add_argument("--components", default="ple,depth,csf,csf_decode,csf_verify,humming,sampling,hc_upmix,lossless_head,head_fingerprint,tiktoken,llguidance")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--install", action="store_true", help="Copy new DLLs into package resources and update its manifest")
     build(parser.parse_args())

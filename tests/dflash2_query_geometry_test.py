@@ -69,6 +69,13 @@ class PhysicalQueryTests(unittest.TestCase):
         geometry.init_short_graphs(owner)
         self.assertEqual(owner._short_query_manager.dispatch(1, 4, 4).cg_mode, graph.Mode.FULL)
         self.assertNotEqual(owner._short_query_manager.dispatch(2, 8, 4).cg_mode, graph.Mode.FULL)
+        owner._adaptive_greedy_batches = True
+        owner.query_cudagraph_manager = Manager(config, None, graph.Mode.DECODE_ONLY, 8)
+        geometry.init_short_graphs(owner)
+        for size in range(2, 8):
+            for manager, rows in ((owner._short_query_manager, 4), (owner.query_cudagraph_manager, 8)):
+                desc = manager.dispatch(size, size * rows, rows)
+                self.assertEqual((desc.cg_mode, desc.num_reqs, desc.num_tokens), (graph.Mode.FULL, size, size * rows))
         owner._deep_c16 = True
         owner.query_cudagraph_manager = Manager(config, None, graph.Mode.DECODE_ONLY, 8)
         geometry.init_short_graphs(owner)
@@ -111,6 +118,11 @@ class PhysicalQueryTests(unittest.TestCase):
             options={"num_speculative_tokens":3,**kwargs}
             self.assertEqual(owner.propose(NS(num_reqs=16),*[None]*10,**options)[:3],(8,7,8))
         owner._sampled_c1_query = True
+        owner._adaptive_greedy_batches = True
+        for size in range(2, 8):
+            for width in (7, 3):
+                self.assertEqual(owner.propose(NS(num_reqs=size), *[None]*10, num_speculative_tokens=width),
+                                 (width+1, width, width+1, *shared))
         for width in (7, 3, 3, 7):
             self.assertEqual(owner.propose(NS(num_reqs=1), *[None]*10, num_speculative_tokens=width),
                              (width+1, width, width+1, *shared))

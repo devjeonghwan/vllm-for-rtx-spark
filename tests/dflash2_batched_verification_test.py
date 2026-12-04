@@ -4,6 +4,7 @@ import ast
 import runpy
 from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
 from support import ROOT, SOURCE, SOURCE_REQUIRED
 
@@ -101,13 +102,80 @@ class CompleteProbeTests(unittest.TestCase):
         options = dict(base, dflash2_greedy_deep_c16=True)
         validate(config, options)
         self.assertTrue(config.additional_config["rtx_spark"][key])
+        adaptive = dict(base, dflash2_adaptive_greedy_batches=True)
+        self.assertFalse(defaults["dflash2_adaptive_greedy_batches"])
+        with self.assertRaisesRegex(ValueError, "native_batch_queries"):
+            _validate_options({"dflash2_adaptive_greedy_batches": True})
+        with self.assertRaises(TypeError):
+            _validate_options({"dflash2_adaptive_greedy_batches": "true"})
+        config.compilation_config = NS(cudagraph_mode=NS(has_full_cudagraphs=lambda: True))
+        validate(config, adaptive)
+        self.assertFalse(config.additional_config["rtx_spark"][key])
+        config.compilation_config.cudagraph_mode.has_full_cudagraphs = lambda: False
+        with self.assertRaisesRegex(ValueError, "full decode graphs"):
+            validate(config, adaptive)
+        config.compilation_config.cudagraph_mode.has_full_cudagraphs = lambda: True
+        spec.num_speculative_tokens_per_batch_size = [(1, 3, 7), (4, 16, 3)]
+        with self.assertRaisesRegex(ValueError, "K7"):
+            validate(config, adaptive)
         config.use_v2_model_runner = False
         with self.assertRaisesRegex(ValueError, "V2"):
             validate(config, options)
 
+    def test_small_greedy_batches_learn_costs_across_cohorts_and_ignore_stale_feedback(self):
+        controller = policy["DeepBatch"](adaptive_batches=True, deep_c16=False)
+        clock = 0
+        with patch.dict(controller.small.observe.__func__.__globals__, {"perf_counter_ns": lambda: clock}):
+            for best, offset in ((3, 0), (7, 1), (3, 0)):
+                group = dict.fromkeys(IDS[offset:offset + 5], 8)
+                visits = []
+                for i in range(100):
+                    width, epoch = controller.choose(group, self.requests, 7)
+                    visits.append(width)
+                    controller.choose({}, self.requests, 7)
+                    clock += (50 if width == 3 else 75) * 1_000_000
+                    count = 2 + i % 2 if best == 3 else (4 if width == 3 else 7)
+                    controller.small.observe(epoch, group, [(width, count)] * 5)
+                self.assertGreaterEqual(visits[-50:].count(best), 40)
+            state = controller.small
+            before = list(state.emitted[3])
+            state.observe(epoch - 2, group, [(3, 4)] * 5)
+            state.observe(epoch, group, [(3, 4)] * 4)
+            state.observe(epoch, group, [(7, 8)] + [(3, 4)] * 4)
+            self.assertEqual(list(state.emitted[3]), before)
+            self.assertIsNone(state.last)
+            self.assertEqual(controller.choose(self.schedule, self.requests, 3), (3, 0))
+            self.requests[IDS[0]].sampling_params.temperature = 1
+            self.assertEqual(controller.choose(group, self.requests, 7), (7, 0))
+            self.requests[IDS[0]].sampling_params.temperature = 0
+            self.requests[IDS[0]].use_structured_output = True
+            self.assertEqual(controller.choose(group, self.requests, 7), (7, 0))
+
 
 @unittest.skipUnless(SOURCE, SOURCE_REQUIRED)
 class WorkerRoutingTests(unittest.TestCase):
+    def test_small_batch_verdict_censors_preemptions_mismatches_invalid_tokens_and_stops(self):
+        tree = ast.parse((SOURCE / "vllm/v1/core/sched/scheduler.py").read_text(encoding="utf8"))
+        method = next(n for n in ast.walk(tree) if getattr(n, "name", "") == "update_from_output")
+        branch = next(n for n in ast.walk(method) if isinstance(n, ast.If)
+                      and "batch_observed is not None" in ast.unparse(n.test)
+                      and "output_is_stale" in ast.unparse(n.test))
+        code = compile(ast.Module([branch], type_ignores=[]), "<small-batch-verdict>", "exec")
+        for stale, stopped, verified, cut, ids, expected in (
+            (False, False, 3, 0, [1, 2, 3], [(3, 3)]),
+            (True, False, 3, 0, [1, 2], []),
+            (False, True, 3, 0, [1, 2], []),
+            (False, False, 2, 0, [1], []),
+            (False, False, 3, 1, [1], []),
+            (False, False, 3, 0, [1, -1], []),
+        ):
+            context = dict(batch_observed=[], stopped=stopped, output_is_stale=stale,
+                           scheduled_spec_token_ids=[-1]*3, generated_token_ids=ids, req_id="r", req_index=1,
+                           model_runner_output=NS(previous_query_widths=[7, 3], verified_draft_widths=[7, verified]),
+                           invalid_drafts_for_metrics={"r": cut})
+            exec(code, context)
+            self.assertEqual(context["batch_observed"], expected)
+
     def test_probe_feedback_skips_invalid_truncated_or_stale_target_verdicts(self):
         path = SOURCE / "vllm/v1/core/sched/scheduler.py"
         tree = ast.parse(path.read_text("utf8"))

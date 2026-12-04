@@ -156,6 +156,13 @@
       "sha256": "ccad467b71d61490df1f2204b7a064990833338615ac135536c5b3a8e2d03a15",
       "filename": "oss_harmony-0.0.11.tar.gz",
       "kind": "sdist"
+    },
+    "humming": {
+      "version": "2a83a065c399b5b5b4f8e3963044173c935ff4db",
+      "url": "https://codeload.github.com/vllm-project/humming/tar.gz/2a83a065c399b5b5b4f8e3963044173c935ff4db",
+      "sha256": "067b87594130d1858c90119879d355ea2a732aca93da2b4aef5b3146d3c1bf0a",
+      "filename": "humming-2a83a065c399b5b5b4f8e3963044173c935ff4db.tar.gz",
+      "kind": "sdist"
     }
   }
 }

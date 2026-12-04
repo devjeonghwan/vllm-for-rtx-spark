@@ -42,6 +42,8 @@ def init_short_graphs(owner):
     manager = owner.query_cudagraph_manager
     owner._short_query_manager = None
     if not owner._native_batch_queries or manager.cudagraph_mode == CUDAGraphMode.NONE:
+        if getattr(owner, "_adaptive_greedy_batches", False):
+            raise ValueError("dflash2_adaptive_greedy_batches requires native DFlash2 decode graphs")
         return
     batches = range(1, owner.max_num_reqs + 1)
     widths = {b: owner._draft_tail_active_steps(b) for b in batches}
@@ -63,6 +65,8 @@ def init_short_graphs(owner):
             requests = {16}
         if width == 3 and getattr(owner, "_sampled_c1_query", False):
             requests.add(1)
+        if width == 3 and getattr(owner, "_adaptive_greedy_batches", False):
+            requests.update(range(2, 8))
         mode = CUDAGraphMode.FULL
         retained = [d for d in graphs._capture_descs[mode] if d.num_reqs in requests
                     and d.uniform_token_count == width + 1 and d.num_tokens == d.num_reqs * (width + 1)]

@@ -46,6 +46,15 @@
       "file": "rtx_head_fingerprint.dll",
       "abi": 1,
       "origin": "Built from src/kernels/head_fingerprint/sha256_leaves.cu"
+    },
+    "csf_verify": {
+      "file": "rtx_csf_verify.dll",
+      "abi": 1,
+      "origin": "Built from src/kernels/csf/verify_moe.cu and verify_moe_host.cpp"
+    },
+    "humming": {
+      "file": "humming/vllm_spark_humming.dll",
+      "origin": "Private stable PyTorch launcher built from pinned Humming and src/kernels/humming/repack.h"
     }
   }
 }

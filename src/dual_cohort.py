@@ -177,7 +177,8 @@ def native_config(base):
             or primary.disable_eagle_block_drop or primary.enable_adaptive_verification
             or base.lora_config or base.kv_transfer_config or base.ec_transfer_config
             or not base.cache_config.enable_prefix_caching
-            or base.scheduler_config.max_num_seqs != 16 or not options.get("target_nvfp4_attn_in")
+            or base.scheduler_config.max_num_seqs != 16
+            or options.get("target_attention_projections", {}).get("input") != "nvfp4"
             or any(getattr(parallel, name) != 1 for name in ("tensor_parallel_size",
                     "pipeline_parallel_size", "data_parallel_size", "decode_context_parallel_size",
                     "prefill_context_parallel_size"))):
@@ -247,6 +248,8 @@ def load_native(runner):
             or native.vllm_config.model_config is not dflash.vllm_config.model_config):
         raise RuntimeError("Draft ownership, separate q/KV, or shared target checks failed")
     runner._cohort_mtp = native
+    from .kernels.dflash2.proposal_head import attach
+    attach(dflash,native)
     log.warning("Cohort ready to plan KV. target=%x dflash=%s native=%s q=%s/%s hc=%s aux=%s",
                 id(runner.model), sorted(dflash.draft_attn_layer_names),
                 sorted(native.draft_attn_layer_names), dflash.draft_logits.dtype, native.draft_logits.dtype,

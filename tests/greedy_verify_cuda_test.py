@@ -54,3 +54,29 @@ class GreedyVerifyCudaTests(unittest.TestCase):
                     b, bc = self.verify(logits, ids, width)
                     self.assertEqual(ac.item(), bc.item())
                     self.assertTrue(torch.equal(a[:, :ac.item()], b[:, :bc.item()]))
+
+    def test_ragged_prefixes_match_stock_in_permuted_slots(self):
+        torch = self.torch
+        device = torch.device("cuda")
+        lengths = [8, 1, 4, 7, 2]
+        width, vocab = 7, 9763
+        offsets = torch.tensor([0, 8, 9, 13, 20, 22], dtype=torch.int32, device=device)
+        slots = torch.tensor([6, 3, 2, 7, 0], dtype=torch.int32, device=device)
+        expanded = torch.cat([slots[i].expand(length) for i, length in enumerate(lengths)])
+        local = torch.cat([torch.arange(n, dtype=torch.int32, device=device) for n in lengths])
+        position = local.long() + 211
+        states = torch.zeros(8, device=device)
+        logits = torch.zeros((sum(lengths), vocab), dtype=torch.bfloat16, device=device)
+        logits[:, 8191:8193] = 2
+        logits[::2, 8191] = -float("inf")
+        ids = torch.full((sum(lengths),), -1, dtype=torch.int32, device=device)
+        for i, size in enumerate(lengths):
+            start = sum(lengths[:i])
+            ids[start + 1:start + size] = logits[start:start + size - 1].argmax(-1).int()
+        ids[10], ids[18] = -1, 2
+        expected, counts = self.reference(logits, None, ids, offsets, position, slots, expanded, local,
+                                          states, states.long(), width, None, use_block_verification=True)
+        actual, actual_counts = self.verify(logits, ids, width, offsets)
+        self.assertTrue(torch.equal(counts, actual_counts))
+        for i, size in enumerate(counts.tolist()):
+            self.assertTrue(torch.equal(actual[i, :size], expected[i, :size]))

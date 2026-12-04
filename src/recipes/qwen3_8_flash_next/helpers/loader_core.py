@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import types
@@ -79,7 +80,8 @@ def read_original_tensor(checkpoint, name, *, max_bytes=2 * 1024**3):
     return torch.frombuffer(payload, dtype=dtype).reshape(metadata["shape"])
 
 
-def iterate_original(checkpoint, files, *, selected=None, require_ple_mmap=True):
+def iterate_original(checkpoint, files, *, selected=None, require_ple_mmap=True,
+                     device=None, workers=0):
     """Yield the original NGram handler's metadata inputs without reading table payload."""
     import torch
 
@@ -88,13 +90,8 @@ def iterate_original(checkpoint, files, *, selected=None, require_ple_mmap=True)
     for name in checkpoint.index:
         if selected is None or selected(name):
             grouped[checkpoint.path(name)].append(name)
-    for path in files:
-        actual = Path(path).resolve()
-        if actual not in wanted or actual not in checkpoint._paths.values():
-            raise ValueError(
-                "The original iterator file must belong to its immutable index"
-            )
-        for name in grouped.get(actual, ()):
+    def original(names):
+        for name in names:
             if name.endswith(".weight_scale.nvfp4_csf_exceptions"):
                 continue
             if TABLE.search(name):
@@ -129,6 +126,20 @@ def iterate_original(checkpoint, files, *, selected=None, require_ple_mmap=True)
                     )
                 yield name, value
 
+    for path in files:
+        actual = Path(path).resolve()
+        if actual not in wanted or actual not in checkpoint._paths.values():
+            raise ValueError(
+                "The original iterator file must belong to its immutable index"
+            )
+        names = grouped.get(actual, ())
+        if workers and device is not None:
+            from .expert_reader import iterate_experts
+
+            yield from iterate_experts(checkpoint, actual, names, original, device, workers, DTYPES)
+        else:
+            yield from original(names)
+
 
 def make_loader_class(default_loader):
     """Keep original DefaultModelLoader bodies; replace the local file iterator binding."""
@@ -140,10 +151,6 @@ def make_loader_class(default_loader):
                 raise NotImplementedError(
                     "This exact-weight facade admits original MBX_LOADER_PREPARE=0 only"
                 )
-            if load_config.model_loader_extra_config.get("enable_multithread_load"):
-                raise ValueError(
-                    "The native bounded reader requires sequential source iteration"
-                )
             if load_config.safetensors_load_strategy not in (None, "lazy"):
                 raise ValueError(
                     "The original raw-file binding does not claim mmap strategy semantics"
@@ -151,22 +158,27 @@ def make_loader_class(default_loader):
             self.mbx_windows_source_stats = []
             self._mbx_selected = None
             self._mbx_iterating = False
+            self._mbx_device = None
 
         def load_model(self, vllm_config, model_config, prefix=""):
             settings = (vllm_config.additional_config or {}).get("rtx_spark", {})
+            self._mbx_device = self.load_config.device or vllm_config.device_config.device
             model = super().load_model(vllm_config, model_config, prefix)
-            if model_config is vllm_config.model_config and settings.get("target_lossless_bf16_head", False):
+            if model_config is not vllm_config.model_config:
+                return model
+            projections = settings.get("target_attention_projections", {})
+            if settings.get("target_lossless_bf16_head", False):
                 from ..lossless_head import install
 
                 install(model, vllm_config)
-            if model_config is vllm_config.model_config and settings.get("target_mxfp8_marlin_out", False):
+            if projections.get("output") == "mxfp8":
                 from ..mxfp8_output import install
 
-                install(model, vllm_config)
-            if model_config is vllm_config.model_config and settings.get("target_nvfp4_attn_in", False):
+                install(model, vllm_config, projections["backend"])
+            if projections.get("input") == "nvfp4":
                 from ..nvfp4_attn_input import install
 
-                install(model, vllm_config)
+                install(model, vllm_config, projections["backend"])
             return model
 
         def _prepare_weights(
@@ -204,8 +216,10 @@ def make_loader_class(default_loader):
             if source.subfolder is not None:
                 model = model / source.subfolder
 
-            def original_iterator(files, use_tqdm, strategy=None, **options):
-                if options.get("local_expert_ids") is not None:
+            def original_iterator(files, use_tqdm, strategy=None, max_workers=0, **options):
+                if max_workers is None:
+                    max_workers = self.DEFAULT_NUM_THREADS
+                if self.local_expert_ids is not None or options.get("local_expert_ids") is not None:
                     raise NotImplementedError(
                         "Initial original loader binding is single-rank, all experts"
                     )
@@ -220,12 +234,22 @@ def make_loader_class(default_loader):
                         files,
                         selected=selection,
                         require_ple_mmap=os.environ.get("MBX_PLE_MMAP") == "1",
+                        device=self._mbx_device,
+                        workers=min(max_workers, 8),
                     )
+                    stats = checkpoint.stats
+                    if stats.get("expert_batches"):
+                        logging.getLogger(__name__).info(
+                            "Loaded %d expert tensors to %s in %d batches (%d bytes, %d file ranges)",
+                            stats["expert_staged_tensors"], self._mbx_device, stats["expert_batches"],
+                            stats["expert_transfer_bytes"], stats["expert_read_ranges"],
+                        )
 
             # Same code object/defaults/closure. Only the OS file-source binding differs.
             method = clone(
                 default_loader._get_weights_iterator,
                 safetensors_weights_iterator=original_iterator,
+                multi_thread_safetensors_weights_iterator=original_iterator,
             )
             yield from method(self, source)
 

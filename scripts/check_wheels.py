@@ -48,6 +48,8 @@ RTX_SPARK_REQUIRED = {
         "kernels/cute/device/b12x/policy/_profiles/__init__.py",
         "kernels/cute/device/b12x/policy/_profiles/data/nvidia.gb10.48sm.json.gz",
         "assets/native/manifest.json", "assets/kernels/manifest.json",
+        "assets/native/humming/manifest.json", "assets/licenses/humming/LICENSE",
+        "recipes/qwen3_8_flash_next/humming_attention.py",
         "recipes/__init__.py", "recipes/qwen3_8_flash_next/__init__.py", "recipes/qwen3_8_flash_next/helpers/__init__.py",
         "recipes/qwen3_8_flash_next/helpers/mbx_marlin_csf.py", "recipes/qwen3_8_flash_next/helpers/mbx_loader.py",
         "recipes/qwen3_8_flash_next/helpers/mbx_depth.py", "recipes/qwen3_8_flash_next/helpers/native_sampling.py",
@@ -62,6 +64,7 @@ RTX_SPARK_REQUIRED = {
         "kernels/sampling/greedy.py",
         "recipes/qwen3_8_flash_next/helpers/mbx_draft_head2.py", "recipes/qwen3_8_flash_next/helpers/mbx_ple_ckpt.py",
         "recipes/qwen3_8_flash_next/helpers/mbx_opt_quant.py", "recipes/qwen3_8_flash_next/helpers/loader_core.py",
+        "recipes/qwen3_8_flash_next/helpers/expert_reader.py",
         "recipes/qwen3_8_flash_next/helpers/csf_codec.py", "recipes/qwen3_8_flash_next/helpers/vllm_fp8_hybrid.py",
         "recipes/qwen3_8_flash_next/helpers/raw_reader.py", "assets/recipes/qwen3_8_flash_next/mtp-depth.json",
         "assets/recipes/qwen3_8_flash_next/qwen3.8-head2.basis.pt",
@@ -69,7 +72,7 @@ RTX_SPARK_REQUIRED = {
         "vendor/llguidance/__init__.py", "vendor/llguidance/_lib.pyd",
     )
 }
-NATIVE_REQUIRED = {"csf_host", "csf_cubin", "csf_decode", "ple_nvme", "ple_async", "depth", "sampling", "lossless_head", "head_fingerprint"}
+NATIVE_REQUIRED = {"csf_host", "csf_cubin", "csf_decode", "csf_verify", "humming", "ple_nvme", "ple_async", "depth", "sampling", "lossless_head", "head_fingerprint"}
 
 
 class WheelError(ValueError):
@@ -125,6 +128,18 @@ def _asset_manifests(archive, names):
         architecture = _native_architecture(archive, info)
         check(architecture == ("CUDA" if key == "csf_cubin" else "ARM64"),
               "Invalid native component architecture: " + key)
+    humming_prefix = native_prefix + "humming/"
+    humming = json.loads(archive.read(humming_prefix + "manifest.json"))
+    expected = {"vllm_spark_humming.dll", "out8.cubin", "out8_m16.cubin", "in4regular.cubin", "in4linear.cubin",
+                "repack4.cubin", "repack8.cubin"}
+    check(isinstance(humming, dict) and set(humming) == expected,
+          "Incomplete Humming launcher or CUDA kernels")
+    for name, digest in humming.items():
+        raw = _asset(archive, names, humming_prefix, name)
+        check(hashlib.sha256(raw).hexdigest() == digest, "Invalid Humming asset hash: " + name)
+        info = archive.getinfo(humming_prefix + name)
+        check(_native_architecture(archive, info) == ("CUDA" if name.endswith(".cubin") else "ARM64"),
+              "Invalid Humming asset architecture: " + name)
     kernel = json.loads(archive.read(kernel_prefix + "manifest.json"))
     check(kernel["schema_version"] == 1 and kernel["target"]["cpu"] == "win_arm64", "Wrong kernel manifest target")
     check(isinstance(kernel["files"], list) and all(isinstance(name, str) for name in kernel["files"]),

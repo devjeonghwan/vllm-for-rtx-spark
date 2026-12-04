@@ -51,6 +51,7 @@ The first start prepares the PLE cache and can take several minutes.
 | 96 GB preset | Context | Slots | KV budget |
 |---|---:|---:|---:|
 | [DFlash2 + MTP (default)](configs/qwen3.8-flash-next/gpu-96gb-dflash2-mtp.yaml) | 262,144 | 16 | 13.52 GB |
+| [DFlash2 + MTP (performance)](configs/qwen3.8-flash-next/gpu-96gb-dflash2-mtp-performance.yaml) | 262,144 | 16 | 13.52 GB |
 | [FAST MTP](configs/qwen3.8-flash-next/gpu-96gb-fast-mtp.yaml) | 409,600 | 16 | 18 GB |
 
 ### Gemma 4 12B IT FP8 Dynamic profiles
@@ -78,12 +79,12 @@ With `--monitor`, open `http://127.0.0.1:8000/monitor/`. The Windows tray icon r
 
 | Source | Profile | Benchmark | Result |
 |---|---|---|---:|
-| This project | DFlash2 + MTP (0.2.1) | AA-AgentPerf-local, full replay | **704.50 s** |
-| This project | DFlash2 + MTP (0.2.1) | SPEED-Bench coding, 80 conversations | 63.60 tok/s |
-| This project | FAST MTP (0.2.1) | AA-AgentPerf-local, full replay | 720.81 s |
-| This project | FAST MTP (0.2.1) | SPEED-Bench coding, 80 conversations | 53.53 tok/s |
-| This project | FAST MTP (0.2.0) | AA-AgentPerf-local, full replay | 727.72 s |
-| This project | FAST MTP (0.2.0) | SPEED-Bench coding, 80 conversations | **70.44 tok/s** |
+| This project | DFlash2 + MTP (performance) | AA-AgentPerf-local, full replay (best of 3) | **674.72 s** |
+| This project | DFlash2 + MTP (performance) | SPEED-Bench coding, 80 conversations | **65.83 tok/s** |
+| This project | DFlash2 + MTP (default) | AA-AgentPerf-local, full replay | 704.50 s |
+| This project | DFlash2 + MTP (default) | SPEED-Bench coding, 80 conversations | 63.60 tok/s |
+| This project | FAST MTP | AA-AgentPerf-local, full replay | 720.81 s |
+| This project | FAST MTP | SPEED-Bench coding, 80 conversations | 53.53 tok/s |
 | TensorFold 1.3.7 | MTP, BF16 KV[^tensorfold-profile] | AA-AgentPerf-local, full replay | 1,225.13 s |
 | TensorFold 1.3.7 | MTP, BF16 KV[^tensorfold-profile] | SPEED-Bench coding, 80 conversations | 54.70 tok/s |
 | NVIDIA[^nvidia-recipe] | llama.cpp (IQ4_XS) | AA-AgentPerf-local, full replay | 1,029.10 s |
@@ -99,7 +100,8 @@ Decode tok/s at one and five concurrent streams. Five-stream results are aggrega
 
 | Source | Profile | Device | Code ×1 (tok/s) | Prose ×1 (tok/s) | Code ×5 (tok/s) | Prose ×5 (tok/s) |
 |---|---|---|---:|---:|---:|---:|
-| This project | DFlash2 + MTP (0.2.1) | ProArt P14 | **115.78** | **74.41** | **261.45** | **180.59** |
+| This project | DFlash2 + MTP (performance) | ProArt P14 | **116.65** | 71.88 | 261.32 | 178.99 |
+| This project | DFlash2 + MTP (default) | ProArt P14 | 115.78 | **74.41** | **261.45** | **180.59** |
 | TensorFold 1.2.7-win1 | MTP, FP8 KV | ProArt P14 | 95.61 | 65.07 | 196.79 | 154.82 |
 | TensorFold 1.2.7-win1 | MTP, FP8 KV | ProArt GR1X[^community-gr1x] | 98.6 | 68.2 | 211.1 | 162.9 |
 
@@ -109,10 +111,12 @@ Decode tok/s at one and five concurrent streams. Five-stream results are aggrega
 
 | Model | Concurrency | Mixed tok/s | Code tok/s | JSON schema tok/s | Prose tok/s |
 |---|---:|---:|---:|---:|---:|
-| Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (0.2.1) | 1 | 79.08 | 66.70 | 48.84 | 43.29 |
-| Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (0.2.1) | 16 | 239.26 | 313.24 | 256.73 | 233.44 |
-| Qwen3.8-Flash-Next-FP4-Local, FAST MTP (0.2.1) | 1 | 60.58 | 55.63 | 47.45 | 41.93 |
-| Qwen3.8-Flash-Next-FP4-Local, FAST MTP (0.2.1) | 16 | 231.30 | 292.80 | 247.15 | 221.88 |
+| Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (performance) | 1 | 75.59 | 67.89 | 47.23 | 45.04 |
+| Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (performance) | 16 | 250.89 | 323.29 | 267.14 | 241.93 |
+| Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (default) | 1 | 79.08 | 66.70 | 48.84 | 43.29 |
+| Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (default) | 16 | 239.26 | 313.24 | 256.73 | 233.44 |
+| Qwen3.8-Flash-Next-FP4-Local, FAST MTP | 1 | 60.58 | 55.63 | 47.45 | 41.93 |
+| Qwen3.8-Flash-Next-FP4-Local, FAST MTP | 16 | 231.30 | 292.80 | 247.15 | 221.88 |
 | Qwen3.8-Flash-Next, TensorFold 1.3.7 | 1 | 70.38 | 63.83 | 48.60 | 39.70 |
 | Qwen3.8-Flash-Next, TensorFold 1.3.7 | 16 | 173.55 | 215.15 | 171.05 | 156.28 |
 | Gemma 4 12B IT FP8 Dynamic | 1 | 17.00 | 16.85 | 16.95 | 16.90 |

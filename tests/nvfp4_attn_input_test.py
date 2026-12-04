@@ -44,6 +44,35 @@ class TargetInputTest(unittest.TestCase):
         )
         return language, config, deps, make, apply
 
+    def test_humming_uses_same_input_quantizer_and_falls_back_to_marlin_when_disabled(self):
+        def humming_pack(layer, weights, scales, scale):
+            layer._rtx_humming_config = "in4"
+            return 1
+
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                language, config, deps, marlin_pack, _ = self.setup_model()
+                core = deps["vllm._rtx_spark.recipes.qwen3_8_flash_next"].dflash_nvfp4_core
+                quantizer = object()
+                deps[candidate.__package__ + ".helpers.mbx_draft_head2"] = NS(_quant_nvfp4=quantizer)
+                core.quantize_weight = Mock(return_value=("weight", "scales", 1.0))
+                humming = NS(pack=Mock(side_effect=humming_pack),
+                             apply=Mock(return_value="humming"))
+                package = sys.modules[candidate.__package__]
+                with patch.dict(sys.modules, deps), patch.object(package, "humming_attention", humming, create=True), \
+                        patch.object(candidate, "unpack", return_value="original"):
+                    candidate.install(language, config, "humming" if enabled else "marlin")
+                    layer = language.model.layers[0].linear_attn.in_proj_qkvz
+                    kernel = layer.quant_method.kernel
+                    kernel.process_weights_after_loading(layer)
+                    self.assertEqual(kernel.apply_weights(layer, harness.Tensor((8, 2560), "bf16")),
+                                     "humming" if enabled else "nvfp4")
+                    self.assertEqual(kernel.apply_weights(layer, harness.Tensor((1, 2560), "bf16")), "original")
+                    self.assertEqual(humming.pack.call_count, 49 if enabled else 0)
+                    self.assertEqual(marlin_pack.call_count, 0 if enabled else 49)
+                    if enabled:
+                        core.quantize_weight.assert_called_with("original", quantizer, chunk_rows=1024)
+
     def test_exact_projection_selection_and_routing(self):
         language, config, deps, make, apply = self.setup_model()
         layer = language.model.layers[0].linear_attn.in_proj_qkvz
@@ -52,7 +81,7 @@ class TargetInputTest(unittest.TestCase):
             candidate.install(language, config)
             self.assertEqual(make.call_count, 48)
             self.assertEqual(dequant.call_count, 48)
-            self.assertEqual(first_qsa._rtx_static_weight_projection, "target_nvfp4_attn_in")
+            self.assertEqual(first_qsa._rtx_static_weight_projection, "target_attention_projections.input")
             for rows in (2, 4, 7, 8):
                 self.assertEqual(
                     layer.quant_method.kernel.apply_weights(layer, harness.Tensor((rows, 2560), "bf16")),
@@ -80,7 +109,8 @@ class TargetInputTest(unittest.TestCase):
         language, config, deps, make, apply = self.setup_model()
         with patch.dict(sys.modules, deps), patch.object(candidate, "unpack"):
             config.kernel_config.linear_backend_per_quant = {"mxfp8": "marlin"}
-            candidate.install(language, config)
+            with self.assertRaisesRegex(ValueError, "requires B12x"):
+                candidate.install(language, config)
             make.assert_not_called()
             config.kernel_config.linear_backend_per_quant = {"mxfp8": "b12x"}
             config.parallel_config.pipeline_parallel_size = 2
@@ -97,6 +127,15 @@ class TargetInputTest(unittest.TestCase):
         layer = language.model.layers[0].linear_attn.in_proj_qkvz
         with self.assertRaisesRegex(ValueError, "block-32"):
             candidate.unpack(layer, deps["torch"])
+
+    def test_explicit_input_projection_requires_an_eligible_layer(self):
+        language, config, deps, make, _ = self.setup_model()
+        for block in language.model.layers:
+            layer = block.self_attn.qkv_proj if hasattr(block, "self_attn") else block.linear_attn.in_proj_qkvz
+            layer.bias = object()
+        with patch.dict(sys.modules, deps), self.assertRaisesRegex(ValueError, "did not match any"):
+            candidate.install(language, config)
+        make.assert_not_called()
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "requires PyTorch")
     def test_unpacks_all_blocks_and_partial_last_chunk(self):

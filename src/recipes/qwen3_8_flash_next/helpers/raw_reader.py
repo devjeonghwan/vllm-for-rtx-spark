@@ -162,10 +162,7 @@ class CSFCheckpoint:
         if not getattr(self, '_closed', True):
             self.close()
 
-    def scale(self, prefix):
-        import torch
-        fixed_name = prefix + '.weight_scale.nvfp4_csf_fixed'
-        exceptions_name = prefix + '.weight_scale.nvfp4_csf_exceptions'
+    def scale_shape(self, prefix):
         weight_name = prefix + '.weight'
         quant_name = re.sub(r'\.experts\.\d+\.[^.]+$', '.experts', prefix)
         quant = self.config['quantization_config']['quantized_layers'][quant_name]
@@ -179,10 +176,18 @@ class CSFCheckpoint:
         rows, columns = shape[0], shape[1] * 2 // 16
         if rows * columns > self.max_scale_bytes:
             raise MemoryError('Expert scale projection exceeds the bounded decoder budget')
-        fixed = self.read_tensor(fixed_name)
+        return rows, columns
+
+    def scale(self, prefix):
+        rows, columns = self.scale_shape(prefix)
+        return self.decode_scale(
+            self.read_tensor(prefix + '.weight_scale.nvfp4_csf_fixed'),
+            self.read_tensor(prefix + '.weight_scale.nvfp4_csf_exceptions'), rows, columns)
+
+    def decode_scale(self, fixed, exceptions, rows, columns):
+        import torch
         if fixed.dtype != torch.uint8 or tuple(fixed.shape) != (rows // 16, 16 * (1 + columns // 2)):
             raise ValueError('Unexpected original fixed scale tensor')
-        exceptions = self.read_tensor(exceptions_name)
         if exceptions.dtype != torch.uint32 or exceptions.ndim != 1:
             raise ValueError('Unexpected original exception tensor')
         decoded = decode_checkpoint_scale(fixed, exceptions, rows, columns).view(torch.float8_e4m3fn)

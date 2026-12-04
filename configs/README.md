@@ -3,6 +3,7 @@
 Pass the preset to `vllm serve` with `--config`.
 
 - [Qwen DFlash2 + MTP (default)](qwen3.8-flash-next/gpu-96gb-dflash2-mtp.yaml) uses `dual_draft_cache` to switch proposers when the engine is idle.
+- [Qwen DFlash2 + MTP (performance)](qwen3.8-flash-next/gpu-96gb-dflash2-mtp-performance.yaml) uses Humming attention projections, CSF MoE verification and a 16-column HC tile.
 - [Qwen FAST MTP](qwen3.8-flash-next/gpu-96gb-fast-mtp.yaml) uses native MTP with HEAD2.
 - [Gemma 4 12B FP8](gemma4-12b-fp8/text.yaml) serves text with BF16 KV cache.
 
@@ -18,6 +19,20 @@ supply any required loader settings and target or draft context overrides yourse
 For Qwen, `draft_fp8` enables FP8 for the MTP drafter. Use `cute_mode` and
 `csf_backend` to select Qwen kernel providers. Both recipes support
 `breakable_cudagraph`. Gemma also supports `fused_fp8` for channelwise FP8 linear layers.
+
+## Qwen performance kernels
+
+Set these choices under `additional-config.rtx_spark.optimizations`.
+
+| Key | Choices | Default |
+|---|---|---|
+| `target_attention_projections` | Select `input: nvfp4`, `output: mxfp8`, or both. The small-row `backend` can be `marlin` (default) or `humming`. | Omit the block to use the model's configured linear backend. |
+| `moe_verify_backend` | `inherit` uses the configured MoE backend. `csf` specializes eligible Marlin expert batches of 1–128 rows. | `inherit` |
+| `hc_down_silu_tile` | `8` or `16` columns for the eight-row HC down projection with SiLU. | `8` |
+| `dflash2_adaptive_greedy_batches` | For 2–7 unconstrained greedy requests, select 3 or 7 DFlash2 draft tokens from verified output lengths and step times. | `false` |
+
+Target projection overrides require the MBX loader and an MXFP8 linear backend of `b12x` or `auto`.
+The dual-proposer preset requires `input: nvfp4`. CSF verification requires Marlin as the active MoE backend.
 
 ## Qwen HEAD2
 

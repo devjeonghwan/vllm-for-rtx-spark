@@ -73,7 +73,7 @@ class WeightUpdateTests(unittest.TestCase):
         reload = entry("model_executor/model_loader/reload/inplace", "reload_weights", scope)
         for path in ("v1/worker/gpu/model_runner", "v1/worker/gpu_model_runner"):
             run = entry(path, "reload_weights", {"reload_weights": reload}, "GPUModelRunner")
-            model = Model(option="target_nvfp4_attn_in")
+            model = Model(option="target_attention_projections.input")
             cfg = NS(model_config=NS(model="old", quantization="modelopt"), load_config=None, lora_config=None)
             runner = NS(vllm_config=cfg, get_model=lambda: model, _rtx_gdn_pipeline=None,
                         reset_lora_state=Mock(), reset_encoder_cache=Mock(), reset_mm_cache=Mock())
@@ -83,7 +83,7 @@ class WeightUpdateTests(unittest.TestCase):
                 yield "weight", "new"
             for args in ((None, "new_path", True), (weights(), None, True), (weights(), None, False)):
                 with self.subTest(path=path, checkpoint=args[2]), self.assertRaisesRegex(
-                        RuntimeError, "target_nvfp4_attn_in.*restart"):
+                        RuntimeError, "target_attention_projections.input.*restart"):
                     run(runner, *args)
                 self.assertEqual(cfg.model_config.model, "old")
                 model.weight.copy_.assert_not_called()
@@ -100,17 +100,17 @@ class WeightUpdateTests(unittest.TestCase):
         start = entry(path, "_start_weight_update", scope, "Worker")
         target_start = entry(path, "start_weight_update", scope, "Worker")
         draft_start = entry(path, "start_draft_weight_update", scope, "Worker")
-        target = Model(1, "target_mxfp8_marlin_out")
+        target = Model(1, "target_attention_projections.output")
         draft = Model(2)
         engine = Mock(supports_draft_weight_update=True)
         worker = NS(vllm_config=None, get_model=lambda: target, get_draft_model=lambda: draft,
                     _weight_update_active=False, _check_weight_transfer_engine=Mock(),
                     weight_transfer_engine=engine, _set_draft_weight_update_target=Mock())
         worker._start_weight_update = MethodType(start, worker)
-        with self.assertRaisesRegex(RuntimeError, "target_mxfp8_marlin_out"):
+        with self.assertRaisesRegex(RuntimeError, "target_attention_projections.output"):
             target_start(worker)
         draft.weight.storage = 1  # Distinct module and Parameter, aliased target storage.
-        with self.assertRaisesRegex(RuntimeError, "target_mxfp8_marlin_out"):
+        with self.assertRaisesRegex(RuntimeError, "target_attention_projections.output"):
             draft_start(worker)
         draft.weight.storage = 2
         draft._rtx_static_weight_projection = "dflash2_fp8_linears"

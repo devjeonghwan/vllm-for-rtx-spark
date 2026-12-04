@@ -1,4 +1,4 @@
-"""Small-batch W8A16 Marlin on the text attention output projection."""
+"""Small-batch W8A16 on the text attention output projection."""
 
 import logging
 
@@ -17,7 +17,8 @@ def output_layers(language, original_type):
         else:
             layer = block.self_attn.o_proj
         method = getattr(layer, "quant_method", None)
-        if type(getattr(method, "kernel", None)) is not original_type:
+        if (type(getattr(method, "kernel", None)) is not original_type
+                and getattr(layer, "_rtx_static_weight_projection", None) != "target_attention_projections.output"):
             continue
         if (layer.output_size_per_partition, layer.input_size_per_partition) != _SHAPE:
             continue
@@ -26,14 +27,14 @@ def output_layers(language, original_type):
         yield layer
 
 
-def use_marlin(x, bias, torch):
+def use_small_row_kernel(x, bias, torch, rows=_ROWS):
     return (not torch.compiler.is_compiling() and bias is None
             and isinstance(x, torch.Tensor) and x.ndim == 2
             and x.is_cuda and x.dtype == torch.bfloat16 and x.shape[1] == _SHAPE[1]
-            and x.shape[0] in _ROWS)
+            and x.shape[0] in rows)
 
 
-def install(model, config):
+def install(model, config, backend="marlin"):
     import torch
     from vllm.model_executor.kernels.linear.mxfp8.b12x import B12xMxfp8LinearKernel
     from vllm.model_executor.layers.quantization.utils.marlin_utils_fp8 import (
@@ -41,16 +42,21 @@ def install(model, config):
     )
 
     overrides = config.kernel_config.linear_backend_per_quant or {}
-    backend = overrides.get("mxfp8", config.kernel_config.linear_backend)
-    if backend not in ("auto", "b12x"):
-        _log.info("Keeping configured MXFP8 linear backend %s", backend)
-        return
+    base_backend = overrides.get("mxfp8", config.kernel_config.linear_backend)
+    if base_backend not in ("auto", "b12x"):
+        raise ValueError(f"target_attention_projections.output requires B12x MXFP8 weights, got {base_backend}")
     language = model.get_language_model() if hasattr(model, "get_language_model") else model
     parallel = config.parallel_config
     if (type(language).__name__ != "Qwen4ExpForCausalLM" or len(language.model.layers) != 48
             or parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1
             or config.lora_config is not None):
-        raise ValueError("target_mxfp8_marlin_out requires the 48-layer Qwen text model, TP1, PP1 and no LoRA")
+        raise ValueError("target_attention_projections.output requires the 48-layer Qwen text model, TP1, PP1 and no LoRA")
+
+    humming = None
+    if backend == "humming":
+        from . import humming_attention as humming
+
+    rows = range(1, 17) if humming is not None else _ROWS
 
     def pack(layer):
         raw = layer.b12x_mxfp8_packed_weight.weight
@@ -60,6 +66,8 @@ def install(model, config):
                 or weights.dtype != torch.float8_e4m3fn or not weights.is_cuda
                 or scales.device != weights.device or scales.dtype not in (torch.float8_e8m0fnu, torch.uint8)):
             raise ValueError("Expected original Qwen E4M3 weights and compact E8M0 block-32 scales")
+        if humming is not None:
+            return humming.pack(layer, weights, scales.view(torch.uint8).reshape(n, k // 32))
         # The Marlin packer replaces the holder's Parameters. B12x retains its own storage.
         holder = torch.nn.Module()
         holder.output_size_per_partition, holder.input_size_per_partition = n, k
@@ -82,17 +90,27 @@ def install(model, config):
             pack(layer)
 
         def apply_weights(self, layer, x, bias=None):
-            if use_marlin(x, bias, torch):
+            if use_small_row_kernel(x, bias, torch, rows):
+                if humming is not None:
+                    if x.shape[0] > 8:
+                        return humming.apply(layer, x, config=layer._rtx_humming_m16_config)
+                    return humming.apply(layer, x)
                 return apply_mxfp8_marlin_linear(x, layer._rtx_out_weight, layer._rtx_out_scale,
                                                  None, _SHAPE[0], _SHAPE[1])
             return super().apply_weights(layer, x, bias)
 
-    count, size = 0, 0
-    for layer in output_layers(language, B12xMxfp8LinearKernel):
+    selected = list(output_layers(language, B12xMxfp8LinearKernel))
+    if not selected:
+        raise ValueError("target_attention_projections.output did not match any eligible Qwen layers")
+    size = 0
+    for layer in selected:
+        if getattr(layer, "_rtx_static_weight_projection", None) == "target_attention_projections.output":
+            if hasattr(layer, "_rtx_humming_config") != (humming is not None):
+                raise ValueError("Restart to change the target attention projection backend")
+            continue
         kernel = OutputKernel(layer.quant_method.kernel.config)
         size += pack(layer)
         layer.quant_method.kernel = kernel
-        layer._rtx_static_weight_projection = "target_mxfp8_marlin_out"
-        count += 1
-    _log.info("Installed selective MXFP8 Marlin on %d Qwen text attention outputs, rows=%s, extra packed bytes=%d",
-              count, _ROWS, size)
+        layer._rtx_static_weight_projection = "target_attention_projections.output"
+    _log.info("Installed small-row MXFP8 on %d Qwen attention outputs with %s, rows=%s, extra packed bytes=%d",
+              len(selected), backend, rows, size)

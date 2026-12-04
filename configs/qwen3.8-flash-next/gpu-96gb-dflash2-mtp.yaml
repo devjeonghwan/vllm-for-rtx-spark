@@ -11,6 +11,9 @@ kernel-config:
     mxfp8: b12x
   moe_backend: marlin
 load-format: mbx
+model-loader-extra-config:
+  enable_multithread_load: true
+  num_threads: 4
 distributed-executor-backend: mp
 gpu-memory-utilization: 0.88
 kv-cache-dtype: fp8
@@ -101,8 +104,11 @@ additional-config:
     greedy_verify: true
     target_lossless_bf16_head: true
     target_masked_bf16_head: true
-    target_mxfp8_marlin_out: true
-    target_nvfp4_attn_in: true
+    optimizations:
+      target_attention_projections:
+        input: nvfp4
+        output: mxfp8
+        backend: marlin
     gdn_single_request_commit: true
     gdn_defer_inplace_commit: true
     dflash2_fp8_linears: true

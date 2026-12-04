@@ -14,7 +14,9 @@ def layers(language, original_type):
             layer, width = block.self_attn.qkv_proj, 13952
         else:
             layer, width = attention.in_proj_qkvz, 16384
-        if type(getattr(getattr(layer, "quant_method", None), "kernel", None)) is not original_type:
+        method = getattr(layer, "quant_method", None)
+        if (type(getattr(method, "kernel", None)) is not original_type
+                and getattr(layer, "_rtx_static_weight_projection", None) != "target_attention_projections.input"):
             continue
         if (layer.output_size_per_partition, layer.input_size_per_partition) != (width, 2560):
             continue
@@ -46,27 +48,35 @@ def unpack(layer, torch, chunk_rows=1024):
     return result
 
 
-def install(model, config):
+def install(model, config, backend="marlin"):
     import torch
     from vllm.model_executor.kernels.linear.mxfp8.b12x import B12xMxfp8LinearKernel
     from vllm.model_executor.layers.quantization.utils.marlin_utils_fp4 import apply_fp4_marlin_linear
     from vllm._rtx_spark.recipes.qwen3_8_flash_next import dflash_nvfp4_core
 
     overrides = config.kernel_config.linear_backend_per_quant or {}
-    backend = overrides.get("mxfp8", config.kernel_config.linear_backend)
-    if backend not in ("auto", "b12x"):
-        _log.info("Keeping configured MXFP8 backend %s", backend)
-        return
+    base_backend = overrides.get("mxfp8", config.kernel_config.linear_backend)
+    if base_backend not in ("auto", "b12x"):
+        raise ValueError(f"target_attention_projections.input requires B12x MXFP8 weights, got {base_backend}")
     language = model.get_language_model() if hasattr(model, "get_language_model") else model
     parallel = config.parallel_config
     if (type(language).__name__ != "Qwen4ExpForCausalLM" or len(language.model.layers) != 48
             or parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1
             or config.lora_config is not None):
-        raise ValueError("target_nvfp4_attn_in requires the 48-layer Qwen target, TP1, PP1 and no LoRA")
+        raise ValueError("target_attention_projections.input requires the 48-layer Qwen target, TP1, PP1 and no LoRA")
+
+    humming = None
+    if backend == "humming":
+        from . import humming_attention as humming
 
     def pack(layer):
         with torch.inference_mode():
-            holder = dflash_nvfp4_core.make(SimpleNamespace(weight=unpack(layer, torch)), chunk_rows=1024)
+            original = unpack(layer, torch)
+            if humming is not None:
+                from .helpers.mbx_draft_head2 import _quant_nvfp4
+                weights, scales, scale = dflash_nvfp4_core.quantize_weight(original, _quant_nvfp4, chunk_rows=1024)
+                return humming.pack(layer, weights, scales, scale)
+            holder = dflash_nvfp4_core.make(SimpleNamespace(weight=original), chunk_rows=1024)
             size = 0
             for suffix in ("weight", "weight_scale", "weight_global_scale"):
                 name = "_rtx_attn_in_" + suffix
@@ -86,6 +96,8 @@ def install(model, config):
 
         def apply_weights(self, layer, x, bias=None):
             if use_nvfp4(x, bias, torch):
+                if humming is not None:
+                    return humming.apply(layer, x)
                 return apply_fp4_marlin_linear(
                     dflash_nvfp4_core.marlin_input(x), layer._rtx_attn_in_weight, layer._rtx_attn_in_weight_scale,
                     layer._rtx_attn_in_weight_global_scale, None, layer.output_size_per_partition,
@@ -93,11 +105,17 @@ def install(model, config):
                 )
             return super().apply_weights(layer, x, bias)
 
-    count, size = 0, 0
-    for layer in layers(language, B12xMxfp8LinearKernel):
+    selected = list(layers(language, B12xMxfp8LinearKernel))
+    if not selected:
+        raise ValueError("target_attention_projections.input did not match any eligible Qwen layers")
+    size = 0
+    for layer in selected:
+        if getattr(layer, "_rtx_static_weight_projection", None) == "target_attention_projections.input":
+            if hasattr(layer, "_rtx_humming_config") != (humming is not None):
+                raise ValueError("Restart to change the target attention projection backend")
+            continue
         size += pack(layer)
         layer.quant_method.kernel = InputKernel(layer.quant_method.kernel.config)
-        layer._rtx_static_weight_projection = "target_nvfp4_attn_in"
-        count += 1
-    _log.info("Installed NVFP4 Marlin on %d Qwen target attention inputs, rows=%s, extra packed bytes=%d",
-              count, _ROWS, size)
+        layer._rtx_static_weight_projection = "target_attention_projections.input"
+    _log.info("Installed small-row NVFP4 on %d Qwen attention inputs with %s, rows=%s, extra packed bytes=%d",
+              len(selected), backend, _ROWS, size)

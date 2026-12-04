@@ -61,7 +61,7 @@ def fixture():
         layers.append(NS(linear_attn=NS(out_proj=layer)) if i%4 != 3 else NS(self_attn=NS(o_proj=layer)))
     language = type("Qwen4ExpForCausalLM", (), {})()
     language.model = NS(layers=layers)
-    config = NS(kernel_config=NS(linear_backend_per_quant={"mxfp8":"b12x"}, linear_backend="auto"),
+    config = NS(additional_config={}, kernel_config=NS(linear_backend_per_quant={"mxfp8":"b12x"}, linear_backend="auto"),
                 parallel_config=NS(tensor_parallel_size=1,pipeline_parallel_size=1), lora_config=None)
     torch = NS(Tensor=Tensor, bfloat16="bf16", uint8="u8", float8_e4m3fn="fp8", float8_e8m0fnu="e8",
                nn=NS(Module=NS, Parameter=lambda t, requires_grad: t), compiler=NS(is_compiling=lambda:False))
@@ -74,13 +74,42 @@ def fixture():
 
 
 class Mxfp8OutputTests(unittest.TestCase):
+    def test_humming_is_selected_per_config_for_initial_pack_and_reload(self):
+        def humming_pack(layer, weights, scales):
+            layer._rtx_humming_config = "out8"
+            layer._rtx_humming_m16_config = "out8_m16"
+            return 1
+
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                language, config, _, marlin_pack, _, deps = fixture()
+                humming = NS(pack=Mock(side_effect=humming_pack), apply=Mock(return_value="humming"))
+                package = sys.modules[output.__package__]
+                with patch.dict(sys.modules, deps), patch.object(package, "humming_attention", humming, create=True):
+                    output.install(language, config, "humming" if enabled else "marlin")
+                    layer = language.model.layers[0].linear_attn.out_proj
+                    kernel = layer.quant_method.kernel
+                    kernel.process_weights_after_loading(layer)
+                    self.assertEqual(kernel.apply_weights(layer, Tensor((8, 6144), "bf16")),
+                                     "humming" if enabled else "marlin")
+                    for rows in (1, 2, 3, 5, 6, 9, 12, 16, 17, 64):
+                        x = Tensor((rows, 6144), "bf16")
+                        expected = "humming" if enabled and rows <= 16 else "original"
+                        self.assertEqual(kernel.apply_weights(layer, x), expected)
+                        if enabled and rows <= 8:
+                            humming.apply.assert_called_with(layer, x)
+                        elif enabled and rows <= 16:
+                            humming.apply.assert_called_with(layer, x, config="out8_m16")
+                    self.assertEqual(humming.pack.call_count, 49 if enabled else 0)
+                    self.assertEqual(marlin_pack.call_count, 0 if enabled else 49)
+
     def test_retains_b12x_for_other_rows_and_updates_packed_buffers_on_reload(self):
         language, config, raw, pack, apply, deps = fixture()
         first = language.model.layers[0].linear_attn.out_proj
         with patch.dict(sys.modules, deps):
             output.install(language, config)
             self.assertEqual(pack.call_count, 48)
-            self.assertEqual(first._rtx_static_weight_projection, "target_mxfp8_marlin_out")
+            self.assertEqual(first._rtx_static_weight_projection, "target_attention_projections.output")
             kernel = first.quant_method.kernel
             for rows in (4, 7, 8):
                 self.assertEqual(kernel.apply_weights(first, Tensor((rows,6144),"bf16")), "marlin")
@@ -99,12 +128,13 @@ class Mxfp8OutputTests(unittest.TestCase):
             output.install(language, config)
             self.assertEqual(pack.call_count, 49)
 
-    def test_skips_explicit_provider_and_nonmatching_layer(self):
+    def test_rejects_conflicting_provider_and_skips_nonmatching_layers(self):
         language, config, raw, pack, _, deps = fixture()
         first = language.model.layers[0].linear_attn.out_proj
         with patch.dict(sys.modules, deps):
             config.kernel_config.linear_backend_per_quant = {"mxfp8": "marlin"}
-            output.install(language, config)
+            with self.assertRaisesRegex(ValueError, "requires B12x"):
+                output.install(language, config)
             pack.assert_not_called()
             config.kernel_config.linear_backend_per_quant = {"mxfp8": "b12x"}
             first.output_size_per_partition = 1280
@@ -113,6 +143,15 @@ class Mxfp8OutputTests(unittest.TestCase):
             self.assertEqual(pack.call_count, 46)
             self.assertFalse(hasattr(first, "_rtx_static_weight_projection"))
             self.assertIs(type(first.quant_method.kernel), B12x)
+
+    def test_explicit_output_projection_requires_an_eligible_layer(self):
+        language, config, _, pack, _, deps = fixture()
+        for block in language.model.layers:
+            layer = block.self_attn.o_proj if hasattr(block, "self_attn") else block.linear_attn.out_proj
+            layer.bias = object()
+        with patch.dict(sys.modules, deps), self.assertRaisesRegex(ValueError, "did not match any"):
+            output.install(language, config)
+        pack.assert_not_called()
 
     def test_rejects_incompatible_scale_layout(self):
         language, config, raw, pack, _, deps = fixture()

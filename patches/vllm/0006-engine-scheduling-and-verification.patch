@@ -41,20 +41,20 @@ index b916d7da2bed09362fbfd3593efb4d8f97abee3a..aff00ab9cc062ee9d0733d48875e367f
      def use_dflash(self) -> bool:
          return self.method == "dflash"
 diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
-index 9ad0d4e65865cfb4b4299cece2d1ccc2ea54c52a..b49b514f353500e0bb135003bc3a352e118912c7 100644
+index 9ad0d4e65865cfb4b4299cece2d1ccc2ea54c52a..2c6919193cfb3fa17ab6f7292b777299ceceddf6 100644
 --- a/vllm/v1/core/sched/output.py
 +++ b/vllm/v1/core/sched/output.py
 @@ -307,6 +307,8 @@ class SchedulerOutput:
      # Dynamic speculative decoding: optimal K chosen by scheduler.
      # Number of spec tokens to schedule for the next step.
      num_spec_tokens_to_schedule: int = 0
-+    # A full-width measurement for this particular 16-request cohort.
-+    rtx_c16_probe_epoch: int = 0
++    # An uncensored greedy verification for this batch membership.
++    rtx_greedy_probe_epoch: int = 0
  
      # Deprecated: cascade attention has been removed, so this is always empty.
      # Kept for out-of-tree schedulers and workers.
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed9f36fb1f 100644
+index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9b21f8860 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
 @@ -81,6 +81,24 @@ from vllm.v1.utils import record_function_or_nullcontext
@@ -94,7 +94,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
          self.scheduler_config = vllm_config.scheduler_config
          self.cache_config = vllm_config.cache_config
          self.lora_config = vllm_config.lora_config
-@@ -304,6 +327,14 @@ class Scheduler(SchedulerInterface):
+@@ -304,6 +327,16 @@ class Scheduler(SchedulerInterface):
          )
          self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
          self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
@@ -102,14 +102,16 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
 +        from vllm._rtx_spark.recipes.qwen3_8_flash_next.verification_budget import parse_costs
 +
 +        self._deep_c16 = None
-+        if options.get("dflash2_greedy_deep_c16"):
++        adaptive_batches = bool(options.get("dflash2_adaptive_greedy_batches"))
++        deep_c16 = bool(options.get("dflash2_greedy_deep_c16"))
++        if adaptive_batches or deep_c16:
 +            from vllm._rtx_spark.recipes.qwen3_8_flash_next.deep_c16 import DeepBatch
-+            self._deep_c16 = DeepBatch()
++            self._deep_c16 = DeepBatch(adaptive_batches=adaptive_batches, deep_c16=deep_c16)
 +        self._dflash_sampled_costs = parse_costs(options.get("dflash2_sampled_c1_query_cost_us"))
          self.dynamic_sd_lookup: list[int] | None = None
          if speculative_config is not None:
              if speculative_config.num_speculative_tokens_per_batch_size:
-@@ -314,7 +345,10 @@ class Scheduler(SchedulerInterface):
+@@ -314,7 +347,10 @@ class Scheduler(SchedulerInterface):
                  )
              self.use_eagle = speculative_config.use_eagle()
              self.use_eagle_block_drop = speculative_config.use_eagle_block_drop()
@@ -121,7 +123,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
                  logger.warning(
                      "EAGLE trailing prefix-cache block dropping is disabled. "
                      "This is experimental and may affect speculative-token "
-@@ -374,6 +408,21 @@ class Scheduler(SchedulerInterface):
+@@ -374,6 +410,21 @@ class Scheduler(SchedulerInterface):
  
          self.has_mamba_layers = kv_cache_config.has_mamba_layers
          self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -143,7 +145,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
          self.need_mamba_block_aligned_split = (
              self.has_mamba_layers and self.cache_config.mamba_cache_mode == "align"
          )
-@@ -460,13 +509,21 @@ class Scheduler(SchedulerInterface):
+@@ -460,13 +511,21 @@ class Scheduler(SchedulerInterface):
              + num_new_local_computed_tokens
              + num_external_computed_tokens
          )
@@ -166,7 +168,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
          # The last block-aligned position whose state can be cached. With
          # Eagle, FullAttn prunes the last matching block, so back off one
          # block to avoid a Mamba cache miss.
-@@ -497,6 +554,8 @@ class Scheduler(SchedulerInterface):
+@@ -497,6 +556,8 @@ class Scheduler(SchedulerInterface):
                  checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
              )
          )
@@ -175,7 +177,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
          if use_internal_checkpoint:
              last_cache_position = 0
          # Invariant: slot p holds the state after exactly (p + 1) * block_size
-@@ -536,6 +595,8 @@ class Scheduler(SchedulerInterface):
+@@ -536,6 +597,8 @@ class Scheduler(SchedulerInterface):
              else block_floored
          )
          stops = (
@@ -184,7 +186,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
              # Same invariant: a chunk starting mid-block stops at the boundary
              # rather than running past it.
              next_block_boundary
-@@ -558,6 +619,11 @@ class Scheduler(SchedulerInterface):
+@@ -558,6 +621,11 @@ class Scheduler(SchedulerInterface):
      def _get_local_prefix_cache_hit(
          self, request: Request
      ) -> tuple[KVCacheBlocks, int, int, bool]:
@@ -196,7 +198,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
          connector = self.connector
          if connector is not None and connector.supports_divergent_local_hybrid_hits:
              return self.kv_cache_manager.get_computed_blocks_for_connector(request)
-@@ -1489,6 +1555,17 @@ class Scheduler(SchedulerInterface):
+@@ -1489,6 +1557,17 @@ class Scheduler(SchedulerInterface):
                  len(num_scheduled_tokens)
              ]
  
@@ -214,15 +216,15 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
          scheduled_encoder_input_stats = None
          if (
              self.log_stats
-@@ -1518,6 +1595,7 @@ class Scheduler(SchedulerInterface):
+@@ -1518,6 +1597,7 @@ class Scheduler(SchedulerInterface):
              kv_cache_block_copies=pending_kv_cache_block_copies,
              kv_connector_block_state=kv_connector_block_state,
              num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
-+            rtx_c16_probe_epoch=probe_epoch,
++            rtx_greedy_probe_epoch=probe_epoch,
              ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
          )
  
-@@ -2040,6 +2118,7 @@ class Scheduler(SchedulerInterface):
+@@ -2040,6 +2120,7 @@ class Scheduler(SchedulerInterface):
          kv_connector_output = model_runner_output.kv_connector_output
          ec_connector_output = model_runner_output.ec_connector_output
          cudagraph_stats = model_runner_output.cudagraph_stats
@@ -230,16 +232,18 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
  
          # Every GPU write enqueued by this and earlier steps has completed, so it is
          # safe to return deferred-free blocks to the pool.
-@@ -2072,6 +2151,8 @@ class Scheduler(SchedulerInterface):
+@@ -2072,6 +2153,10 @@ class Scheduler(SchedulerInterface):
          # NOTE(woosuk): As len(num_scheduled_tokens) can be up to 1K or more,
          # the below loop can be a performance bottleneck. We should do our best
          # to avoid expensive operations inside the loop.
-+        deep_observed = [] if (self._deep_c16 is not None and scheduler_output.rtx_c16_probe_epoch
-+                               and len(num_scheduled_tokens) == 16) else None
++        probe_epoch = scheduler_output.rtx_greedy_probe_epoch
++        probing = self._deep_c16 is not None and probe_epoch
++        deep_observed = [] if probing and len(num_scheduled_tokens) == 16 else None
++        batch_observed = [] if probing and self._deep_c16.small is not None and 2 <= len(num_scheduled_tokens) <= 7 else None
          stopped_running_reqs: set[Request] = set()
          stopped_preempted_reqs: set[Request] = set()
          for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
-@@ -2107,6 +2188,7 @@ class Scheduler(SchedulerInterface):
+@@ -2107,6 +2192,7 @@ class Scheduler(SchedulerInterface):
                  sampled_token_ids[req_index] if sampled_token_ids else []
              )
  
@@ -247,7 +251,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
              scheduled_spec_token_ids = (
                  scheduler_output.scheduled_spec_decode_tokens.get(req_id)
              )
-@@ -2117,6 +2199,16 @@ class Scheduler(SchedulerInterface):
+@@ -2117,6 +2203,16 @@ class Scheduler(SchedulerInterface):
                  num_sampled = self.num_sampled_tokens_per_step
                  num_accepted = max(len(generated_token_ids) - num_sampled, 0)
                  num_rejected = num_draft_tokens - num_accepted
@@ -264,7 +268,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
                  # Rejections roll back num_computed_tokens (and, under async
                  # scheduling, num_output_placeholders, which covers the spec
                  # tokens). A stale rejection count predates the preemption
-@@ -2130,7 +2222,7 @@ class Scheduler(SchedulerInterface):
+@@ -2130,7 +2226,7 @@ class Scheduler(SchedulerInterface):
                      spec_decoding_stats,
                      num_draft_tokens=num_draft_tokens,
                      num_accepted_tokens=num_accepted,
@@ -273,7 +277,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
                      request_id=req_id,
                  )
                  if request.spec_decode_metrics is not None:
-@@ -2138,10 +2230,8 @@ class Scheduler(SchedulerInterface):
+@@ -2138,10 +2234,8 @@ class Scheduler(SchedulerInterface):
                      # count, mirroring make_spec_decoding_stats; the accepted
                      # bucket (j) is unaffected.
                      adj_draft_tokens = num_draft_tokens
@@ -286,26 +290,38 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
                      request.spec_decode_metrics.observe(
                          num_draft_tokens=adj_draft_tokens,
                          num_accepted=num_accepted,
-@@ -2196,6 +2286,9 @@ class Scheduler(SchedulerInterface):
+@@ -2196,6 +2290,19 @@ class Scheduler(SchedulerInterface):
                  request.resumable = False
                  stopped = True
  
++            if (batch_observed is not None and not stopped and not output_is_stale
++                    and scheduled_spec_token_ids and generated_token_ids):
++                physical = model_runner_output.previous_query_widths
++                verified = model_runner_output.verified_draft_widths
++                if (physical is not None and verified is not None and physical[req_index] in (3, 7)
++                        and physical[req_index] == verified[req_index] == len(scheduled_spec_token_ids)
++                        and not (invalid_drafts_for_metrics or {}).get(req_id)
++                        and 1 <= len(generated_token_ids) <= verified[req_index] + 1
++                        and all(t >= 0 for t in generated_token_ids)):
++                    batch_observed.append((physical[req_index], len(generated_token_ids)))
 +            if third_accepted is not None and not stopped:
 +                deep_observed.append(third_accepted)
 +
              routed_experts = None
              should_emit_output = bool(
                  new_token_ids or pooler_output is not None or stopped
-@@ -2290,6 +2383,8 @@ class Scheduler(SchedulerInterface):
+@@ -2290,6 +2397,10 @@ class Scheduler(SchedulerInterface):
                  assert not prompt_logprobs_tensors
                  assert prompt_token_id_logprobs is None
  
 +        if deep_observed is not None:
-+            self._deep_c16.observe(scheduler_output.rtx_c16_probe_epoch, num_scheduled_tokens, deep_observed)
++            self._deep_c16.observe(probe_epoch, num_scheduled_tokens, deep_observed)
++        if batch_observed is not None:
++            self._deep_c16.small.observe(probe_epoch, num_scheduled_tokens, batch_observed)
          # Remove the stopped requests from the running and waiting queues.
          if stopped_running_reqs:
              self.running = remove_all(self.running, stopped_running_reqs)
-@@ -2767,6 +2862,10 @@ class Scheduler(SchedulerInterface):
+@@ -2767,6 +2878,10 @@ class Scheduler(SchedulerInterface):
          """Free the request's KV blocks, deferring the return to the block
          pool when an in-flight GPU step may still write them.
          """
@@ -316,7 +332,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..780dcc1333e24a5af94121175cfe9fed
          if self._request_blocks_can_be_freed(request):
              self.kv_cache_manager.free(request)
              return
-@@ -2866,6 +2965,11 @@ class Scheduler(SchedulerInterface):
+@@ -2866,6 +2981,11 @@ class Scheduler(SchedulerInterface):
              self.prev_step_scheduled_req_ids.clear()
  
          reset_successful = self.kv_cache_manager.reset_prefix_cache()
@@ -367,7 +383,7 @@ index 4b1b9ecc2eede6347d839ef52683f3d40a306af5..ec92a7ca04b2cecb24205a2a506fe6af
      def append_output_token_ids(
          self,
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
-index 57cef586f81fd48337bf43a437c392127ecc1a6b..8e1577149b1f8a3d7699c21381d788375805a773 100644
+index 57cef586f81fd48337bf43a437c392127ecc1a6b..fafb6358f6e2db2bc3887f01c8004d7fb3cc7133 100644
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
 @@ -1,4 +1,5 @@
@@ -426,7 +442,7 @@ index 57cef586f81fd48337bf43a437c392127ecc1a6b..8e1577149b1f8a3d7699c21381d78837
 +
 +            self._rtx_gdn_pipeline = GDNReplayPipeline.install(vllm_config)
 +        self._sampled_query_slots = ([None] * self.max_num_reqs
-+                                     if options.get("dflash2_sampled_c1_query_cost_us") else None)
++                                     if options.get("dflash2_sampled_c1_query_cost_us") or options.get("dflash2_adaptive_greedy_batches") else None)
 +        if options.get("dflash2_confidence_budget"):
 +            from vllm._rtx_spark.recipes.qwen3_8_flash_next.confidence_budget import DraftConfidenceBudget
 +
@@ -929,7 +945,7 @@ index b81ddf6d73350d3114c96e4194331952cf15bef2..bcb028ad1b798fabb51aece3769ceb1a
 +    if serving_shapes:
 +        logger.info("Post-capture serving warmup finished in %.3f s", perf_counter() - started)
 diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
-index 04feb5da025a6072f100eaba485baefe74247aaa..590c4034e430ca1929d4dc37df33c147bae99461 100644
+index 04feb5da025a6072f100eaba485baefe74247aaa..591fc1d5a8d9fdc0be8d08826d919f7b0b7d3088 100644
 --- a/vllm/v1/worker/gpu_worker.py
 +++ b/vllm/v1/worker/gpu_worker.py
 @@ -1,4 +1,5 @@
@@ -955,7 +971,20 @@ index 04feb5da025a6072f100eaba485baefe74247aaa..590c4034e430ca1929d4dc37df33c147
      def load_model(self, *, load_dummy_weights: bool = False) -> None:
          with (
              self._maybe_get_memory_pool_context(tag="weights"),
-@@ -834,6 +838,12 @@ class Worker(WorkerBase):
+@@ -593,6 +597,12 @@ class Worker(WorkerBase):
+         ):
+             self.model_runner.load_model(load_dummy_weights=load_dummy_weights)
+ 
++            options = (self.vllm_config.additional_config or {}).get("rtx_spark", {})
++            if options.get("moe_verify_backend") == "csf" or options.get("hc_down_silu_tile") == 16:
++                from vllm._rtx_spark.recipes.qwen3_8_flash_next.worker_kernels import validate_loaded_kernels
++
++                validate_loaded_kernels(self.model_runner.get_model(), self.device, options)
++
+         if has_ec_transfer():
+             get_ec_transfer().start_worker_services()
+ 
+@@ -834,6 +844,12 @@ class Worker(WorkerBase):
              )
          return {(pp_rank, tp_rank): metadata}
  
@@ -968,7 +997,7 @@ index 04feb5da025a6072f100eaba485baefe74247aaa..590c4034e430ca1929d4dc37df33c147
      def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
          return self.model_runner.get_kv_cache_spec()
  
-@@ -961,6 +971,10 @@ class Worker(WorkerBase):
+@@ -961,6 +977,10 @@ class Worker(WorkerBase):
              with self._get_cudagraph_capture_context():
                  cuda_graph_memory_bytes = self.model_runner.capture_model()
  
@@ -979,7 +1008,7 @@ index 04feb5da025a6072f100eaba485baefe74247aaa..590c4034e430ca1929d4dc37df33c147
          # Compare actual vs estimated CUDA graph memory (if we did profiling)
          if (
              hasattr(self, "cudagraph_memory_estimate")
-@@ -1537,6 +1551,13 @@ class Worker(WorkerBase):
+@@ -1537,6 +1557,13 @@ class Worker(WorkerBase):
                  "active. Call finish_weight_update first."
              )
  
@@ -993,7 +1022,7 @@ index 04feb5da025a6072f100eaba485baefe74247aaa..590c4034e430ca1929d4dc37df33c147
          try:
              if is_draft:
                  self._set_draft_weight_update_target()
-@@ -1603,6 +1624,10 @@ class Worker(WorkerBase):
+@@ -1603,6 +1630,10 @@ class Worker(WorkerBase):
          if not self._weight_update_is_draft:
              self.model_runner.reset_lora_state()
  
@@ -1004,7 +1033,7 @@ index 04feb5da025a6072f100eaba485baefe74247aaa..590c4034e430ca1929d4dc37df33c147
      def shutdown(self) -> None:
          gc.unfreeze()
  
-@@ -1654,6 +1679,7 @@ def init_worker_distributed_environment(
+@@ -1654,6 +1685,7 @@ def init_worker_distributed_environment(
          moe_backend=getattr(vllm_config.kernel_config, "moe_backend", None),
      )
      set_custom_all_reduce(not parallel_config.disable_custom_all_reduce)

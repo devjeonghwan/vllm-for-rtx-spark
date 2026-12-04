@@ -11,6 +11,9 @@ kernel-config:
     mxfp8: b12x
   moe_backend: marlin
 load-format: mbx
+model-loader-extra-config:
+  enable_multithread_load: true
+  num_threads: 4
 distributed-executor-backend: mp
 gpu-memory-utilization: 0.88
 kv-cache-dtype: fp8

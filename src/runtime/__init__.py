@@ -106,12 +106,11 @@ def prepare_engine_args(args):
             register()  # Native dependencies/providers are independent of recipes.
             adapter.bind_recipe(args, name)
     if integration is not None:
-        from ..optimizations import resolve_options, validate_options, apply_options
+        from ..optimizations import apply_options
         from ..optimizations.compilation import resolve_compilation_options
 
         supplied = resolve_compilation_options(dict(options, model=name), integration.options)
-        resolved = resolve_options(supplied, integration.options)
-        validate_options(args, resolved, integration.options)
+        resolved = integration.resolve_options(args, supplied)
         from ..plugin import register
 
         adapter.bind_recipe(args, name)
@@ -141,12 +140,10 @@ def configure_engine(config, *, engine_args=None):
         raise RuntimeError("RTX Spark engine arguments were not prepared")
     name, integration = _model_integration(config, options, prepared=(True, name) if is_prepared else None)
     if integration is not None:
-        from ..optimizations import resolve_options, validate_options
         from ..optimizations.compilation import resolve_compilation_options
 
         supplied = resolve_compilation_options(dict(options, model=name), integration.options)
-        resolved = resolve_options(supplied, integration.options)
-        validate_options(config, resolved, integration.options)
+        resolved = integration.resolve_options(config, supplied)
         integration.validate(config, resolved)
         adapter.bind_recipe(config, name)
     elif name == "none":

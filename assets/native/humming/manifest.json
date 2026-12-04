@@ -1,0 +1,9 @@
+{
+  "out8.cubin": "38de893d97d4c037852b39a564026c49628349db6e8fc67aad115e6daccbb903",
+  "in4regular.cubin": "e2faf2126d895d5da3f6b40cd311adb5d86ef90b0cb5fd751b863ac54585decc",
+  "in4linear.cubin": "fca634daff7cce2cb6902aa09c271dedaadad35c5843c8ca4cc7727ac6b2d224",
+  "repack4.cubin": "5e4efd4728b8227ba148d90f5524c77fd78496ac2b323a44ab4f306a3c1b4f5d",
+  "repack8.cubin": "71815df408c754060d8f0f2da576f8ef6e370f67fdd8b68b95eb62331fc53a40",
+  "vllm_spark_humming.dll": "1df2c2d6392ba46f6b4e59ece24d9b723205881052ffd98e36c1a594adedf7fb",
+  "out8_m16.cubin": "1a1f77dd41cdb0bb7797a3ecddf29f35f8a3541fab6c46923cbcdea9265c41d0"
+}

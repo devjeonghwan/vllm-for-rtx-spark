@@ -28,6 +28,16 @@ class Option:
 MODEL = Option("model", str)
 
 
+def current_kernel_option(name, default):
+    """Read a resolved worker option while constructing layer and warmup state."""
+    from vllm.config import get_current_vllm_config_or_none
+
+    config = get_current_vllm_config_or_none()
+    additional = getattr(config, "additional_config", None)
+    options = additional.get("rtx_spark") if isinstance(additional, dict) else None
+    return options.get(name, default) if isinstance(options, dict) else default
+
+
 def resolve_options(options, declarations):
     """Resolve defaults and reject misspellings before performing any mutation.
 

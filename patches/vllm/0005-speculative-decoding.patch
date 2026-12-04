@@ -45,10 +45,10 @@ index d64e51bfa8bfbea005003c4051fc270769a6fcef..4ec211884c435b2f6d24d4418297ebc0
                  "Qwen4Exp speculative decoding supports only its native MTP "
                  "checkpoint and linear n-gram proposers"
 diff --git a/vllm/model_executor/models/qwen3_dflash2.py b/vllm/model_executor/models/qwen3_dflash2.py
-index 861a7c5412eae543c8a112a10f19a0e77dde5ab8..01519b44bf95e9d4687d86570295bb14cbe5f79e 100644
+index 861a7c5412eae543c8a112a10f19a0e77dde5ab8..48edda55f7a22438be19643faf3dc22bff5de1ba 100644
 --- a/vllm/model_executor/models/qwen3_dflash2.py
 +++ b/vllm/model_executor/models/qwen3_dflash2.py
-@@ -86,6 +86,9 @@ def dflash2_grouped_conv_impl(
+@@ -86,6 +86,9 @@
      group_size: int,
  ) -> torch.Tensor:
      """DFlash2 grouped convolution adapted from LightSeek TokenSpeed PR #1399."""
@@ -58,7 +58,7 @@ index 861a7c5412eae543c8a112a10f19a0e77dde5ab8..01519b44bf95e9d4687d86570295bb14
      num_rows, num_channels = x.shape
      output = torch.empty_like(x)
      if num_rows == 0:
-@@ -296,6 +299,27 @@ def _score_edges(
+@@ -296,6 +299,27 @@
      anchor_token_ids: torch.Tensor,
      top_k: int,
  ) -> torch.Tensor:
@@ -86,7 +86,7 @@ index 861a7c5412eae543c8a112a10f19a0e77dde5ab8..01519b44bf95e9d4687d86570295bb14
      successors = successor_table[candidate_ids]
      predecessor_ids = torch.cat(
          (
-@@ -377,13 +401,15 @@ class DFlash2Qwen3Model(DFlashQwen3Model):
+@@ -377,13 +401,15 @@
          self.input_embedding_scale = float(
              draft_config.get("input_embedding_scale", 1.0)
          )
@@ -103,6 +103,18 @@ index 861a7c5412eae543c8a112a10f19a0e77dde5ab8..01519b44bf95e9d4687d86570295bb14
                  params_dtype=vllm_config.model_config.dtype,
                  prefix=maybe_prefix(prefix, "candidate_selector"),
              )
+@@ -408,6 +434,11 @@
+     def compute_candidates(
+         self, hidden_states: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
++        shared = getattr(self, "_spark_shared_proposal_head", None)
++        if shared is not None:
++            proposal = shared.compute(hidden_states, self.model.candidate_selector.top_k)
++            if proposal is not None:
++                return proposal
+         return self.candidate_logits_processor.get_top_k_tokens(
+             self.lm_head, hidden_states, self.model.candidate_selector.top_k
+         )
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
 index 73be62319a64bfd8e0986811fdfce1a0e3914123..00194de77ccff6d68702bff4d30dc36d9db0c595 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
@@ -239,7 +251,7 @@ index 5a13441ee8920f86ea6f940afa907fa682cb83b5..f4d8e20704366046c072bc55d9f85524
      def set_attn(
          self,
 diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
-index bb14621129127a07cc1d266067b89d5cbd87dc1e..31c1b4eb3a6cf57153849c960f8f42bf31d66e3a 100644
+index bb14621129127a07cc1d266067b89d5cbd87dc1e..b114ccb75e145fc80052ebfbaf07899530e582cc 100644
 --- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
 @@ -21,12 +21,14 @@ def _selector_walk_kernel(
@@ -380,7 +392,7 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..31c1b4eb3a6cf57153849c960f8f42bf
              top_k=self.top_k,
              BLOCK_K=block_k,
              num_warps=1,
-@@ -192,11 +223,144 @@ class DFlash2Speculator(DFlashSpeculator):
+@@ -192,11 +223,148 @@ class DFlash2Speculator(DFlashSpeculator):
      def __init__(self, vllm_config: VllmConfig, device: torch.device):
          super().__init__(vllm_config, device)
          draft_config = self.draft_model_config.hf_config.dflash_config
@@ -398,6 +410,7 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..31c1b4eb3a6cf57153849c960f8f42bf
 +            self.candidate_sampler.json_lex = JsonDraft(vllm_config, self.max_num_reqs, device)
 +        self._scheduled_tail = options.get("dflash2_scheduled_tail", False)
 +        self._single_verify_widths = {int(width) for width in options.get("dflash2_verify_cost_us", {})}
++        self._adaptive_greedy_batches = bool(options.get("dflash2_adaptive_greedy_batches"))
 +        self._sampled_c1_query = bool(options.get("dflash2_sampled_c1_query_cost_us"))
 +        self._deep_c16 = bool(options.get("dflash2_greedy_deep_c16"))
 +        self._last_physical_query = 0
@@ -476,13 +489,16 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..31c1b4eb3a6cf57153849c960f8f42bf
 +        expected = self._draft_tail_active_steps(input_batch.num_reqs)
 +        query = self
 +        short_manager = getattr(self, "_short_query_manager", None)
-+        sampled_short = (getattr(self, "_sampled_c1_query", False)
-+                         and input_batch.num_reqs == 1 and requested == 3)
++        alternate_short = requested == 3 and (
++            (input_batch.num_reqs == 1 and getattr(self, "_sampled_c1_query", False))
++            or (2 <= input_batch.num_reqs <= 7 and expected == 7
++                and getattr(self, "_adaptive_greedy_batches", False))
++        )
 +        deep = (getattr(self, "_deep_c16", False) and input_batch.num_reqs == 16 and requested == 5)
 +        if deep:
 +            short_manager = getattr(self, "_deep_query_manager", None)
 +        if (short_manager is not None and short_manager._graphs_captured
-+                and not dummy_run and not is_profile and type(requested) is int and (requested == expected == 3 or sampled_short or deep)):
++                and not dummy_run and not is_profile and type(requested) is int and (requested == expected == 3 or alternate_short or deep)):
 +            from vllm._rtx_spark.recipes.qwen3_8_flash_next.dflash_query import short_query
 +
 +            query = short_query(self, requested)
@@ -496,7 +512,7 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..31c1b4eb3a6cf57153849c960f8f42bf
 +        )
 +        # Request-local target widths share a single full-width draft graph.
 +        # The worker masks its unused suffix when exporting the proposal.
-+        budget_matches = sampled_short or deep or requested == expected or (
++        budget_matches = alternate_short or deep or requested == expected or (
 +            input_batch.num_reqs == 1 and expected == self.num_speculative_steps
 +            and requested in getattr(self, "_single_verify_widths", ())
 +        )
@@ -526,7 +542,7 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..31c1b4eb3a6cf57153849c960f8f42bf
      def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
          # fp32 so the walk and the rejection that checks it read the same
          # distribution; -inf because the cache kernel writes only the K
-@@ -219,15 +383,16 @@ class DFlash2Speculator(DFlashSpeculator):
+@@ -219,15 +387,16 @@ class DFlash2Speculator(DFlashSpeculator):
              num_tokens_across_dp,
              cudagraph_runtime_mode,
          )
@@ -548,7 +564,7 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..31c1b4eb3a6cf57153849c960f8f42bf
          )
          unary_logits = unary_logits.view_as(candidate_ids)
          scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
-@@ -235,13 +400,16 @@ class DFlash2Speculator(DFlashSpeculator):
+@@ -235,13 +404,16 @@ class DFlash2Speculator(DFlashSpeculator):
              candidate_ids,
              scores,
              num_reqs,

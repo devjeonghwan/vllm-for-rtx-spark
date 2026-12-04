@@ -27,3 +27,5 @@ python scripts/prepare_dependencies.py llguidance
 ```
 
 Archives are cached in `.build/downloads/`, Python dependencies in `.build/vendor/`, and native binding sources in `.build/sources/`. Use `--offline` with a populated archive cache or `--output <directory>` to prepare changed inputs in a fresh directory. Prebuilt ARM64 Python bindings are in `assets/python/`.
+
+Rebuild the SM121 attention projection kernels and ARM64 launcher with CUDA 13.5 using `scripts/build-native-assets.ps1 -Components humming -Install`.

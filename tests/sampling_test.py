@@ -139,7 +139,7 @@ class SamplingTests(unittest.TestCase):
             owner.sampler.apply_sampling_params.assert_called_once_with(
                 logits, expanded, mapping, idx, pos, draft, local, lengths
             )
-            fast.assert_called_once_with(processed, verified, owner.num_speculative_steps)
+            fast.assert_called_once_with(processed, verified, owner.num_speculative_steps, cu)
 
     def test_single_greedy_fallback(self):
         owner, logits, slots = fixture()
@@ -149,9 +149,9 @@ class SamplingTests(unittest.TestCase):
         states = sampler.sampling_states
         states.temperature.np[idx] = 0
         verified = SimpleNamespace(ndim=1, shape=(8,), stride=lambda axis: 1)
-        self.assertFalse(sampling._single_greedy(owner, logits, slots, None, verified))
+        self.assertFalse(sampling._greedy(owner, logits, slots, None, verified))
         other_vocab = SimpleNamespace(shape=(4, 7, 4096))
-        self.assertFalse(sampling._single_greedy(owner, logits, idx, other_vocab, verified))
+        self.assertFalse(sampling._greedy(owner, logits, idx, other_vocab, verified))
         for obj, attr, value in (
             (states.temperature, "np", np.ones(4)),
             (states, "num_logprobs", np.full(4, 5)),
@@ -165,7 +165,20 @@ class SamplingTests(unittest.TestCase):
             (verified, "stride", lambda axis: 2),
         ):
             with self.subTest(attr=attr), patch.object(obj, attr, value):
-                self.assertFalse(sampling._single_greedy(owner, logits, idx, None, verified))
+                self.assertFalse(sampling._greedy(owner, logits, idx, None, verified))
+
+    def test_greedy_group_selects_only_active_slots(self):
+        owner, logits, slots = fixture()
+        owner.enable_adaptive_verification = False
+        verified = SimpleNamespace(ndim=1, shape=(8,), stride=lambda axis: 1)
+        states = owner.sampler.sampling_states
+        states.temperature.np[slots] = 0
+        self.assertTrue(sampling._greedy(owner, logits, slots, None, verified))
+        states.num_logprobs[slots[-1]] = 3
+        self.assertFalse(sampling._greedy(owner, logits, slots, None, verified))
+        states.num_logprobs[slots[-1]] = -1
+        states.temperature.np[slots[0]] = 0.7
+        self.assertFalse(sampling._greedy(owner, logits, slots, None, verified))
 
     def test_noncontiguous_request_slots_use_selected_state(self):
         owner, logits, idx = fixture()

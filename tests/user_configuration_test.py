@@ -65,10 +65,12 @@ class UserConfigurationTests(unittest.TestCase):
         self.basis = self.directory / "custom.basis.pt"
         self.basis.write_bytes(b"CPU fixture; no tensor loading")
 
-    def prepare(self, **options):
+    def prepare(self, *, engine=None, **options):
         args = NS(model="custom-variant", speculative_config={"num_speculative_tokens": 7},
                   parallel_config=NS(tensor_parallel_size=1),
                   additional_config={"rtx_spark": dict(model="qwen3.8-flash-next", **options)})
+        if engine:
+            vars(args).update(engine)
         with patch.object(bootstrap, "initialize"), patch.object(cute, "configure"), \
                 patch.object(csf, "resolve_csf_provider", return_value={"library": Path("fixture.dll")}):
             runtime.prepare_engine_args(args)
@@ -117,13 +119,97 @@ class UserConfigurationTests(unittest.TestCase):
             self.assertEqual(args.additional_config["rtx_spark"]["greedy_verify"], enabled)
             self.assertEqual(os.environ["MBX_GREEDY_VERIFY"], "1" if enabled else "0")
 
+    def test_kernel_choices_reach_workers_independently_with_head2_off(self):
+        choices = {
+            "target_attention_projections": {"output": "mxfp8", "backend": "humming"},
+            "moe_verify_backend": "csf",
+            "hc_down_silu_tile": 16,
+        }
+        defaults = {"target_attention_projections": {}, "moe_verify_backend": "inherit", "hc_down_silu_tile": 8}
+        for name, choice in choices.items():
+            with self.subTest(name=name):
+                args = self.prepare(engine={"load_format": "mbx", "kernel_config": {"moe_backend": "marlin"}},
+                                    draft_head2=False, optimizations={name: choice})
+                runtime.configure_engine(args)
+                runtime.configure_engine(args)  # Serialized configuration must resolve the same way.
+                settings = args.additional_config["rtx_spark"]
+                self.assertEqual({key: settings.get(key, default) for key, default in defaults.items()},
+                                 {**defaults, name: choice})
+
+    def test_invalid_kernel_choices_fail_during_preparation(self):
+        for options in (
+            {"target_attention_projections": {"backend": "humming"}},
+            {"target_attention_projections": {"input": "mxfp8"}},
+            {"target_attention_projections": {"output": "mxfp8", "backend": "triton"}},
+            {"target_attention_projections": {"ouptut": "mxfp8"}},
+            {"target_nvfp4_attn_in": True, "target_attention_projections": {"input": "nvfp4"}},
+            {"dual_draft_cache": True, "target_attention_projections": {"output": "mxfp8"}},
+            {"moe_verify_backend": "marlin"},
+            {"hc_down_silu_tile": True}, {"hc_down_silu_tile": 32},
+        ):
+            with self.subTest(options=options), self.assertRaises((ValueError, TypeError)):
+                self.prepare(engine={"load_format": "mbx"}, optimizations=options)
+
+    def test_kernel_choices_respect_upstream_backend_precedence(self):
+        projections = {"input": "nvfp4", "backend": "marlin"}
+        for engine, options in (
+            ({"kernel_config": {"linear_backend_per_quant": {"mxfp8": "cutlass"}}},
+             {"target_attention_projections": projections}),
+            ({"kernel_config": {"moe_backend": "marlin"}, "moe_backend": "cutlass"},
+             {"moe_verify_backend": "csf"}),
+            ({"load_format": "safetensors"}, {"target_attention_projections": projections}),
+        ):
+            with self.subTest(engine=engine), self.assertRaises(ValueError):
+                self.prepare(engine={"load_format": "mbx", **engine}, optimizations=options)
+        # A per-quantization backend takes precedence over the global linear backend.
+        args = self.prepare(engine={"load_format": "mbx", "linear_backend": "cutlass",
+                                    "kernel_config": {"linear_backend_per_quant": {"mxfp8": "b12x"}}},
+                            target_attention_projections=projections)
+        self.assertEqual(args.additional_config["rtx_spark"]["target_attention_projections"], projections)
+
+    def test_published_projection_flags_resolve_to_marlin(self):
+        for enabled, expected in (
+            ({"target_nvfp4_attn_in": True}, {"input": "nvfp4"}),
+            ({"target_mxfp8_marlin_out": True}, {"output": "mxfp8"}),
+            ({"target_nvfp4_attn_in": True, "target_mxfp8_marlin_out": True},
+             {"input": "nvfp4", "output": "mxfp8"}),
+        ):
+            with self.subTest(enabled=enabled):
+                args = self.prepare(engine={"load_format": "mbx"}, **enabled)
+                settings = args.additional_config["rtx_spark"]
+                self.assertEqual(settings["target_attention_projections"], {**expected, "backend": "marlin"})
+                self.assertFalse(settings.keys() & enabled.keys())
+
+    def test_legacy_kernel_flags_reach_workers_as_canonical_choices(self):
+        legacy = {"target_nvfp4_attn_in": True, "target_mxfp8_marlin_out": True,
+                  "humming_attention": True, "csf_moe_verify": True, "hc_down_silu_tile16": True}
+        args = self.prepare(engine={"load_format": "mbx", "kernel_config": {"moe_backend": "marlin"}},
+                            draft_head2=False, **legacy)
+        runtime.configure_engine(args)
+        settings = args.additional_config["rtx_spark"]
+        self.assertFalse(settings.keys() & legacy.keys())
+        self.assertEqual(settings["target_attention_projections"],
+                         {"input": "nvfp4", "output": "mxfp8", "backend": "humming"})
+        self.assertEqual(settings["moe_verify_backend"], "csf")
+        self.assertEqual(settings["hc_down_silu_tile"], 16)
+
+    def test_legacy_kernel_keys_cannot_override_new_selections(self):
+        for legacy, canonical in (
+            ({"humming_attention": False}, {"target_attention_projections": {"output": "mxfp8"}}),
+            ({"csf_moe_verify": True}, {"moe_verify_backend": "inherit"}),
+            ({"hc_down_silu_tile16": True}, {"hc_down_silu_tile": 8}),
+        ):
+            with self.subTest(legacy=legacy), self.assertRaisesRegex(ValueError, "cannot be combined"):
+                self.prepare(engine={"load_format": "mbx"}, optimizations=canonical, **legacy)
+
     def test_default_cache_selection_reaches_spawn_and_clears_for_other_configs(self):
-        args = self.prepare(dual_draft_cache=True, draft_head2_basis=str(self.basis))
+        dual = {"dual_draft_cache": True, "target_attention_projections": {"input": "nvfp4"}}
+        args = self.prepare(engine={"load_format": "mbx"}, draft_head2_basis=str(self.basis), **dual)
         self.assertTrue(qwen_dual_cache.enabled())
         self.assertTrue(self.spawn(args)["dual_draft_cache"])
         self.prepare()
         self.assertFalse(qwen_dual_cache.enabled())
-        self.prepare(optimizations={"dual_draft_cache": True})
+        self.prepare(engine={"load_format": "mbx"}, optimizations=dual)
         runtime.prepare_engine_args(NS(model="unrelated", additional_config={}))
         self.assertFalse(qwen_dual_cache.enabled())
         self.assertNotIn(qwen_dual_cache._SPAWN_FLAG, os.environ)
@@ -216,6 +302,36 @@ class UserConfigurationTests(unittest.TestCase):
         for shape in ((0, 128), (128, 0), (128, 127)):
             with self.subTest(shape=shape), self.assertRaises(ValueError):
                 core.expected_storage_bytes(*shape)
+
+    def test_kernel_choices_reject_unreachable_shapes_and_execution_modes(self):
+        projections = {"target_attention_projections": {"output": "mxfp8"}}
+        humming = {"output": "mxfp8", "backend": "humming"}
+        args = self.prepare(engine={"load_format": "mbx", "max_num_batched_tokens": 1},
+                            target_attention_projections=humming)
+        self.assertEqual(args.additional_config["rtx_spark"]["target_attention_projections"], humming)
+        for engine, options, error in (
+            ({"max_num_batched_tokens": 3}, projections, "max-num-batched-tokens"),
+            ({"max_num_batched_tokens": 1}, {"target_attention_projections": dict(humming, input="nvfp4")},
+             "target_attention_projections.input"),
+            ({"enable_lora": True}, projections, "LoRA"),
+            ({"pipeline_parallel_size": 1, "parallel_config": NS(pipeline_parallel_size=2)},
+             projections, "PP1"),
+            ({"model_config": NS(dtype="float16")}, {"hc_down_silu_tile": 16}, "bfloat16"),
+            ({"model_config": NS(hf_text_config=NS(num_experts_per_tok=4))},
+             {"moe_verify_backend": "csf"}, "num_experts_per_tok"),
+        ):
+            with self.subTest(engine=engine, options=options), self.assertRaisesRegex(ValueError, error):
+                self.prepare(engine={"load_format": "mbx", **engine}, optimizations=options)
+        with patch.dict(os.environ, {"VLLM_BATCH_INVARIANT": "1"}):
+            with self.assertRaisesRegex(ValueError, "VLLM_BATCH_INVARIANT"):
+                self.prepare(hc_down_silu_tile=16)
+            self.assertEqual(self.prepare(hc_down_silu_tile=8).additional_config["rtx_spark"]["hc_down_silu_tile"], 8)
+
+    def test_csf_accepts_auto_without_forcing_the_global_moe_backend(self):
+        args = self.prepare(engine={"kernel_config": {"moe_backend": "auto"}},
+                            moe_verify_backend="csf")
+        self.assertEqual(args.kernel_config["moe_backend"], "auto")
+        self.assertEqual(args.additional_config["rtx_spark"]["moe_verify_backend"], "csf")
 
 
 if __name__ == "__main__":
