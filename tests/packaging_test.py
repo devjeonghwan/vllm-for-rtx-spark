@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, redirect_stdout
 import io
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -61,6 +62,10 @@ class InstallationPackagingTests(unittest.TestCase):
             files = {
                 "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "sources.lock.json", "assets/vllm.png", "assets/monitor-screenshot.png",
                 "configs/model/gpu.yaml", "requirements/constraints.txt", "scripts/install.ps1",
+                "scripts/install-desktop.ps1", "spark_monitor/Monitor.ps1", "spark_monitor/MonitorWindow.cs",
+                "spark_monitor/DesktopBridge.cs", "spark_monitor/MonitorTheme.cs", "spark_monitor/MonitorLayout.cs",
+                "spark_monitor/MonitorShell.cs", "spark_monitor/monitor.ico", "spark_monitor/models.py", "spark_monitor/backend.py",
+                "spark_monitor/__init__.py", "spark_monitor/weights.json", "spark_monitor/__pycache__/models.pyc",
                 "patches/vllm/manifest.json",
                 *EXPECTED_BENCHMARKS, "scripts/README.md", "tests/README.md",
                 # Developer sources and private results are not installation inputs.
@@ -78,19 +83,24 @@ class InstallationPackagingTests(unittest.TestCase):
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text("fixture", encoding="utf-8")
+            (root / "Install.cmd").write_bytes((ROOT / "Install.cmd").read_bytes())
             wheel = output / (PACKAGER["CORE_WHEEL_PREFIX"] + "cp313-cp313-win_arm64.whl")
             wheel.write_bytes(b"wheel fixture; checked by a mocked validator")
             version = dict(PACKAGER["_VERSION"], manifest_path=lambda: root / "patches/vllm/manifest.json")
             namespace = PACKAGER["main"].__globals__
             captures = []
+            def capture_archive(path, entries):
+                captures.append((path, entries))
+                path.write_bytes(b"installation ZIP fixture")
+
             with patch.dict(namespace, ROOT=root, _VERSION=version,
-                            archive=lambda path, entries: captures.append((path, entries))), \
+                            archive=capture_archive), \
                     patch("subprocess.run") as checker, \
                     patch("zipfile.ZipFile", side_effect=AssertionError("CPU contracts must not create ZIPs")), \
                     patch("sys.argv", ["package_release.py", "--output", str(output)]):
                 yield root, output, wheel, checker, captures
 
-    def test_packages_only_installation_zip_and_reports_existing_wheel(self):
+    def test_packages_desktop_installer_zip_and_existing_wheel(self):
         with self.prepared_release() as (root, output, wheel, checker, captures):
             build_info = output / "build-info.json"
             build_info.write_text("{}", encoding="utf-8")
@@ -111,11 +121,19 @@ class InstallationPackagingTests(unittest.TestCase):
                 "wheels/" + wheel.name, "manifest.json", "README.md", "LICENSE",
                 "THIRD_PARTY_NOTICES.md", "sources.lock.json", "build-info.json", "assets/vllm.png", "assets/monitor-screenshot.png",
                 "configs/model/gpu.yaml", "requirements/constraints.txt", "scripts/install.ps1",
+                "Install.cmd", "scripts/install-desktop.ps1", "spark_monitor/Monitor.ps1", "spark_monitor/MonitorWindow.cs",
+                "spark_monitor/DesktopBridge.cs", "spark_monitor/MonitorTheme.cs", "spark_monitor/MonitorLayout.cs",
+                "spark_monitor/MonitorShell.cs", "spark_monitor/monitor.ico", "spark_monitor/models.py", "spark_monitor/backend.py",
+                "spark_monitor/__init__.py", "spark_monitor/weights.json",
                 *EXPECTED_BENCHMARKS, "scripts/README.md", "tests/README.md",
             })
             self.assertEqual(len(names), len(set(names)))
             self.assertTrue(all(path.is_file() for path, _ in entries))
-            self.assertEqual(json.loads(stdout.getvalue())["artifacts"], [destination.name, wheel.name])
+            self.assertEqual(json.loads(stdout.getvalue())["artifacts"], ["Install.cmd", destination.name, wheel.name])
+            cmd = (output / "Install.cmd").read_bytes()
+            self.assertIn(f"$version = '{PACKAGER['VERSION']}'\r\n".encode(), cmd)
+            self.assertNotIn(b"@PROJECT_VERSION@", cmd)
+            self.assertIn(hashlib.sha256(destination.read_bytes()).hexdigest().encode(), cmd)
             self.assertEqual(old_source.read_bytes(), b"preserve old release evidence")
             self.assertEqual(wheel.read_bytes(), b"wheel fixture; checked by a mocked validator")
 

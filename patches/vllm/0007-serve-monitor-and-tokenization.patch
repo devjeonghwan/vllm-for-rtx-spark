@@ -88,6 +88,29 @@ index 94e6545c08994815a968f2a5b8d4daf84ebdee91..4fee188129c49135035f77b2054920f1
  
      def validate(self, args: argparse.Namespace) -> None:
          validate_parsed_serve_args(args)
+diff --git a/vllm/entrypoints/generate/base/serving.py b/vllm/entrypoints/generate/base/serving.py
+--- a/vllm/entrypoints/generate/base/serving.py
++++ b/vllm/entrypoints/generate/base/serving.py
+@@ -11,6 +11,9 @@
+ from pydantic import ConfigDict
+ 
+ from vllm import RequestOutput
++from vllm._rtx_spark.recipes.qwen3_8_flash_next.context_budget import (
++    dflash2_context_limit,
++)
+ from vllm.engine.protocol import EngineClient
+ from vllm.entrypoints.generate.base.protocol import (
+     PerRequestMetrics,
+@@ -150,6 +153,9 @@
+         self.renderer = engine_client.renderer
+         self.input_processor = engine_client.input_processor
+         vllm_config = getattr(engine_client, "vllm_config", None)
++        self.draft_context_limit = dflash2_context_limit(
++            self.model_config, getattr(vllm_config, "speculative_config", None)
++        )
+         kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+         self.has_kv_connector = kv_transfer_config is not None
+ 
 diff --git a/vllm/entrypoints/launchers/api_server/entry.py b/vllm/entrypoints/launchers/api_server/entry.py
 index e5ba536e1128d1950ea84f5e3635a3ec5bc0cdb2..a55b8a2e5a102afe9b24ba1c22192f258e9ab86c 100644
 --- a/vllm/entrypoints/launchers/api_server/entry.py
@@ -300,6 +323,196 @@ index 44161439b6909fa7954c2b6cd34d9bfd7495ab5a..797a01617a8779b12152a0033ada0057
      async def dummy_shutdown() -> None:
          pass
  
+diff --git a/vllm/entrypoints/openai/chat_completion/batch_serving.py b/vllm/entrypoints/openai/chat_completion/batch_serving.py
+--- a/vllm/entrypoints/openai/chat_completion/batch_serving.py
++++ b/vllm/entrypoints/openai/chat_completion/batch_serving.py
+@@ -152,6 +152,7 @@
+                 self._extract_prompt_len(engine_prompt),
+                 self.default_sampling_params,
+                 self.override_max_tokens,
++                draft_context_limit=self.draft_context_limit,
+             )
+             single_request = single_requests[i]
+             sampling_params = single_request.to_sampling_params(
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -349,6 +349,7 @@
+                 self.default_sampling_params,
+                 self.override_max_tokens,
+                 truncate_prompt_tokens=request.truncate_prompt_tokens,
++                draft_context_limit=self.draft_context_limit,
+             )
+ 
+             sampling_params: SamplingParams | BeamSearchParams
+diff --git a/vllm/entrypoints/openai/completion/protocol.py b/vllm/entrypoints/openai/completion/protocol.py
+--- a/vllm/entrypoints/openai/completion/protocol.py
++++ b/vllm/entrypoints/openai/completion/protocol.py
+@@ -430,9 +430,9 @@
+     @model_validator(mode="before")
+     @classmethod
+     def normalize_null_max_tokens(cls, data):
+-        if isinstance(data, dict) and data.get("max_tokens") is None:
++        if isinstance(data, dict) and "max_tokens" in data and data["max_tokens"] is None:
+             data = data.copy()
+-            data["max_tokens"] = cls.model_fields["max_tokens"].default
++            del data["max_tokens"]
+         return data
+ 
+     @model_validator(mode="before")
+diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
+--- a/vllm/entrypoints/openai/completion/serving.py
++++ b/vllm/entrypoints/openai/completion/serving.py
+@@ -161,6 +161,8 @@
+                 self.default_sampling_params,
+                 self.override_max_tokens,
+                 truncate_prompt_tokens=request.truncate_prompt_tokens,
++                draft_context_limit=self.draft_context_limit,
++                max_tokens_is_default="max_tokens" not in request.model_fields_set,
+             )
+ 
+             sampling_params: SamplingParams | BeamSearchParams
+diff --git a/vllm/entrypoints/openai/responses/serving.py b/vllm/entrypoints/openai/responses/serving.py
+--- a/vllm/entrypoints/openai/responses/serving.py
++++ b/vllm/entrypoints/openai/responses/serving.py
+@@ -432,6 +432,7 @@
+                 truncate_prompt_tokens=(
+                     -1 if request.truncation != "disabled" else None
+                 ),
++                draft_context_limit=self.draft_context_limit,
+             )
+ 
+             sampling_params = request.to_sampling_params(
+@@ -706,6 +707,7 @@
+                     self._extract_prompt_len(engine_input),
+                     self.default_sampling_params,
+                     self.override_max_tokens,
++                    draft_context_limit=self.draft_context_limit,
+                 )
+             elif isinstance(context, ParsableContext):
+                 (engine_input,) = await self._render_next_turn(
+@@ -728,6 +730,7 @@
+                     truncate_prompt_tokens=(
+                         -1 if context.request.truncation != "disabled" else None
+                     ),
++                    draft_context_limit=self.draft_context_limit,
+                 )
+ 
+             # OPTIMIZATION
+diff --git a/vllm/entrypoints/scale_out/render/serving.py b/vllm/entrypoints/scale_out/render/serving.py
+--- a/vllm/entrypoints/scale_out/render/serving.py
++++ b/vllm/entrypoints/scale_out/render/serving.py
+@@ -4,6 +4,9 @@
+ 
+ from fastapi import Request
+ 
++from vllm._rtx_spark.recipes.qwen3_8_flash_next.context_budget import (
++    dflash2_context_limit,
++)
+ from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+ from vllm.entrypoints.anthropic.serving import AnthropicServingMessages
+ from vllm.entrypoints.generate.base.protocol import MMPayload
+@@ -57,6 +60,10 @@
+         )
+ 
+         self.online_renderer = online_renderer
++        renderer_config = getattr(online_renderer.renderer, "config", None)
++        self.draft_context_limit = dflash2_context_limit(
++            self.model_config, getattr(renderer_config, "speculative_config", None)
++        )
+         self.tool_server = tool_server
+ 
+         self._merge_inline_system = (
+@@ -125,6 +132,7 @@
+             self.default_sampling_params,
+             self.override_max_tokens,
+             truncate_prompt_tokens=request.truncate_prompt_tokens,
++            draft_context_limit=self.draft_context_limit,
+         )
+         params = request.to_sampling_params(max_tokens, self.default_sampling_params)
+ 
+@@ -223,6 +231,8 @@
+                 self.default_sampling_params,
+                 self.override_max_tokens,
+                 truncate_prompt_tokens=request.truncate_prompt_tokens,
++                draft_context_limit=self.draft_context_limit,
++                max_tokens_is_default="max_tokens" not in request.model_fields_set,
+             )
+             params = request.to_sampling_params(
+                 max_tokens, self.default_sampling_params
+@@ -290,6 +300,7 @@
+             self.default_sampling_params,
+             self.override_max_tokens,
+             truncate_prompt_tokens=(-1 if request.truncation != "disabled" else None),
++            draft_context_limit=self.draft_context_limit,
+         )
+         params = request.to_sampling_params(max_tokens, self.default_sampling_params)
+ 
+diff --git a/vllm/entrypoints/scale_out/token_in_token_out/serving.py b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
+--- a/vllm/entrypoints/scale_out/token_in_token_out/serving.py
++++ b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
+@@ -328,6 +328,7 @@
+                 input_length=self._extract_prompt_len(engine_input),
+                 default_sampling_params=self.default_sampling_params,
+                 override_max_tokens=self.override_max_tokens,
++                draft_context_limit=self.draft_context_limit,
+             )
+ 
+         if self.force_no_detokenize:
+diff --git a/vllm/entrypoints/serve/utils/api_utils.py b/vllm/entrypoints/serve/utils/api_utils.py
+--- a/vllm/entrypoints/serve/utils/api_utils.py
++++ b/vllm/entrypoints/serve/utils/api_utils.py
+@@ -16,6 +16,9 @@
+ from starlette.background import BackgroundTask, BackgroundTasks
+ 
+ from vllm import envs
++from vllm._rtx_spark.recipes.qwen3_8_flash_next.context_budget import (
++    apply_dflash2_limit,
++)
+ from vllm.engine.arg_utils import EngineArgs
+ from vllm.entrypoints.generate.base.protocol import StreamOptions
+ from vllm.entrypoints.openai.models.protocol import LoRAModulePath
+@@ -173,6 +176,9 @@
+     default_sampling_params: dict,
+     override_max_tokens: int | None = None,
+     truncate_prompt_tokens: int | None = None,
++    *,
++    draft_context_limit: int | None = None,
++    max_tokens_is_default: bool = False,
+ ) -> int:
+     if truncate_prompt_tokens is not None:
+         limit = truncate_prompt_tokens
+@@ -193,7 +199,7 @@
+         else default_sampling_params.get("max_tokens")
+     )
+ 
+-    return min(
++    effective_max_tokens = min(
+         val
+         for val in (
+             model_max_tokens,
+@@ -202,6 +208,10 @@
+             platform_max_tokens,
+         )
+         if val is not None
++    )
++    return apply_dflash2_limit(
++        draft_context_limit, input_length, effective_max_tokens,
++        automatic=max_tokens is None or max_tokens_is_default,
+     )
+ 
+ 
+diff --git a/vllm/entrypoints/speech_to_text/base/serving.py b/vllm/entrypoints/speech_to_text/base/serving.py
+--- a/vllm/entrypoints/speech_to_text/base/serving.py
++++ b/vllm/entrypoints/speech_to_text/base/serving.py
+@@ -513,6 +513,7 @@
+             request.max_completion_tokens,
+             input_len,
+             self.default_sampling_params,
++            draft_context_limit=self.draft_context_limit,
+         )
+ 
+         if request.use_beam_search:
 diff --git a/vllm/renderers/hf.py b/vllm/renderers/hf.py
 index ec5b2d96ff7faa1e40ffc7909d5c733348413d25..b355fd0c479c44f03e271eef542cfb7013735802 100644
 --- a/vllm/renderers/hf.py

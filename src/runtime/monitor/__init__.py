@@ -5,7 +5,7 @@ import os
 def add_cli_args(parser):
     group = parser.add_argument_group("Local monitor")
     group.add_argument("--monitor", action="store_true", default=False,
-                       help="Enable the local monitor at /monitor/ and its Windows tray icon.")
+                       help="Expose local request statistics to the RTX Spark desktop Monitor.")
     return parser
 
 

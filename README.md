@@ -15,13 +15,27 @@
 
 ## Install
 
-Requirements: ARM64 Python 3.13 and an NVIDIA driver compatible with CUDA 13.4.
+### One-click install (recommended)
 
-- Set GPU memory to 96 GB, leaving 32 GB for Windows.
-- Set the Windows paging file to 98,304 MB initial / 131,072 MB maximum ([details](https://forums.developer.nvidia.com/t/rtx-spark-on-windows-cuda-allocations-consume-system-commit-even-with-96-gib-dedicated-gpu-memory/386453)).
-- Qwen3.8-Flash-Next-FP4-Local needs at least 32 GB of free NVMe space for its PLE cache.
+On Windows ARM64 with an RTX Spark N1X and a CUDA 13.4-compatible NVIDIA driver, download **Install.cmd** from the [Windows release](https://github.com/devjeonghwan/vllm-for-rtx-spark/releases) and double-click it. Setup installs a private ARM64 Python runtime, installs vLLM and opens **vLLM Monitor**. You can reopen it from the Start menu.
 
-Download and extract the ARM64 ZIP from [Releases](https://github.com/devjeonghwan/vllm-for-rtx-spark/releases), then install with Python/pip:
+#### Monitor
+
+<p align="center">
+<img src="assets/monitor-screenshot.png" alt="vLLM Monitor desktop window" width="960">
+</p>
+
+1. Choose a model and a profile. For Qwen, **DFlash2 + MTP (default)** is preselected.
+2. Choose **Download and start**. Monitor downloads missing weights to `C:\models` by default. To choose another folder or use a local checkpoint, open **Configuration → Model files**.
+3. When the server is running, copy its API address. The window shows recent requests, token rates, the selected configuration and server logs.
+
+Close the window to keep Monitor in the Windows notification area. Click its tray icon to reopen it. Stop the server to change the model or profile. **Exit** also closes the Monitor.
+
+For the 96 GB Qwen presets, allocate 96 GB of GPU memory and configure a Windows page file of 98,304 MB initial / 131,072 MB maximum. The first launch also needs at least 32 GB of free NVMe space for the PLE cache. [Windows memory configuration](https://forums.developer.nvidia.com/t/rtx-spark-on-windows-cuda-allocations-consume-system-commit-even-with-96-gib-dedicated-gpu-memory/386453)
+
+### Manual install
+
+Extract the ARM64 release ZIP and install with ARM64 Python 3.13:
 
 ```powershell
 .\scripts\install.ps1 -Python python
@@ -34,7 +48,7 @@ uv python install cpython-3.13-windows-aarch64-none
 .\scripts\install.ps1 -UseUv
 ```
 
-`-UseUv` uses the active virtual environment or creates `.venv`; `-Environment <path>` overrides it. Download model weights separately.
+`-UseUv` uses the active virtual environment or creates `.venv`. Use `-Environment <path>` to select another environment.
 
 ## Run
 
@@ -64,12 +78,7 @@ The first start prepares the PLE cache and can take several minutes.
 |---|---:|---|
 | 25 GB | 8 GB | [Default](configs/gemma4-12b-fp8/text.yaml) |
 
-## Monitor
-<p align="center">
-<img src="assets/monitor-screenshot.png" alt="monitor" width="960">
-</p>
-
-With `--monitor`, open `http://127.0.0.1:8000/monitor/`. The Windows tray icon reopens the dashboard after closing the browser.
+With `--monitor`, a server started from the command line exposes local request statistics to the desktop Monitor. Select the preset for that port to view the server. Stop a manually launched server from its own terminal.
 
 ## Benchmarks
 

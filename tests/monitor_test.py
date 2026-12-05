@@ -236,18 +236,13 @@ class RouteTests(unittest.TestCase):
         app=FastAPI(lifespan=life)
         engine=Engine()
         original=engine.generate
-        monitor=web.install_monitor(app,arguments(),engine)
-        with patch(PACKAGE+'.tray.Tray') as tray, TestClient(app,base_url='http://127.0.0.1:8000',client=('127.0.0.1',30000)) as client:
-            self.assertEqual(client.get('/monitor/').status_code,200)
-            self.assertEqual(client.get('/monitor/app.js').status_code,200)
-            for name, signature in (('vllm.png', b'\x89PNG\r\n\x1a\n'),
-                                    ('favicon.ico', b'\x00\x00\x01\x00')):
-                response = client.get('/monitor/' + name)
-                self.assertEqual(response.status_code,200)
-                self.assertTrue(response.content.startswith(signature))
-                self.assertEqual(response.headers['cache-control'],'no-store')
-                self.assertEqual(client.get('/monitor/' + name,headers={'Origin':'https://evil.example'}).status_code,403)
-            self.assertEqual(client.get('/monitor/tray.py').status_code,404)
+        with patch.dict("os.environ", {"RTX_SPARK_MONITOR_TOKEN": ""}):
+            monitor=web.install_monitor(app,arguments(),engine)
+        with TestClient(app,base_url='http://127.0.0.1:8000',client=('127.0.0.1',30000)) as client:
+            self.assertEqual(client.get('/monitor/').status_code,404)
+            response=client.get('/monitor/api/session')
+            self.assertEqual(response.json(), {"protocol": 1, "session": None})
+            self.assertEqual(response.headers['cache-control'],'no-store')
             self.assertEqual(client.get('/monitor/api/state').json()['model'],'local-model')
             row=monitor.begin('long',params(),"input 한글 "*3000,{})
             monitor.observe(row,output(text="output 🙂 "*3000,finished=True))
@@ -258,16 +253,35 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(client.get('/monitor/api/state',headers={'Host':'evil.example'}).status_code,403)
             self.assertEqual(client.get('/monitor/api/state',headers={'Sec-Fetch-Site':'cross-site'}).status_code,403)
             self.assertEqual(client.get('/monitor/api/requests/999').status_code,404)
-            self.assertEqual(client.post('/monitor/api/stop',json={}).status_code,400)
-            self.assertEqual(client.post('/monitor/api/stop',json={'confirm':True}).status_code,503)
+            self.assertEqual(client.post('/monitor/api/stop').status_code,403)
         self.assertEqual(phases,['enter','exit'])
         self.assertEqual(engine.generate,original)
         self.assertTrue(monitor.closed)
-        tray.assert_called_once_with('http://127.0.0.1:8000/monitor/')
-        tray.return_value.start.assert_called_once_with()
-        tray.return_value.close.assert_called_once_with()
-        with patch(PACKAGE+'.tray.Tray'), TestClient(app,base_url='http://127.0.0.1',client=('192.0.2.1',30000)) as remote:
-            self.assertEqual(remote.get('/monitor/').status_code,403)
+        with TestClient(app,base_url='http://127.0.0.1',client=('192.0.2.1',30000)) as remote:
+            self.assertEqual(remote.get('/monitor/api/session').status_code,403)
+
+    def test_managed_telemetry_and_stop_require_the_launching_session(self):
+        import hashlib
+        import threading
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        web = importlib.import_module(PACKAGE + '.web')
+        app = FastAPI()
+        with patch.dict("os.environ", {"RTX_SPARK_MONITOR_TOKEN": "owner"}):
+            monitor = web.install_monitor(app, arguments(), Engine())
+        with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 30000)) as client:
+            self.assertEqual(client.get('/monitor/api/session').json()['session'],
+                             hashlib.sha256(b"owner").hexdigest())
+            self.assertEqual(client.get('/monitor/api/state').status_code, 403)
+            self.assertEqual(client.get('/monitor/api/requests/1').status_code, 403)
+            self.assertEqual(client.post('/monitor/api/stop', headers={'X-Monitor-Token':'other'}).status_code, 403)
+            headers = {"X-Monitor-Token": "owner"}
+            self.assertEqual(client.get('/monitor/api/state', headers=headers).status_code, 200)
+            self.assertEqual(client.post('/monitor/api/stop', headers=headers).status_code, 503)
+            stopped = threading.Event()
+            monitor.shutdown = stopped.set
+            self.assertEqual(client.post('/monitor/api/stop', headers=headers).status_code, 200)
+            self.assertTrue(stopped.wait(1))
 
 
 @unittest.skipUnless(SOURCE, "Set VLLM_RTX_SPARK_SOURCE_DIR for the composed parser")

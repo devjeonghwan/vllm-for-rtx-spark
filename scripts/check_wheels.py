@@ -54,6 +54,7 @@ RTX_SPARK_REQUIRED = {
         "recipes/qwen3_8_flash_next/helpers/mbx_marlin_csf.py", "recipes/qwen3_8_flash_next/helpers/mbx_loader.py",
         "recipes/qwen3_8_flash_next/helpers/mbx_depth.py", "recipes/qwen3_8_flash_next/helpers/native_sampling.py",
         "recipes/qwen3_8_flash_next/verification_budget.py", "recipes/qwen3_8_flash_next/confidence_budget.py",
+        "recipes/qwen3_8_flash_next/context_budget.py",
         "recipes/qwen3_8_flash_next/dflash_query.py", "kernels/dflash2/json_draft_lex.py", "kernels/dflash2/json_draft_gpu.py",
         "recipes/qwen3_8_flash_next/dflash_fp8_linears.py", "recipes/qwen3_8_flash_next/draft_fp8_projection.py",
         "recipes/qwen3_8_flash_next/mxfp8_output.py", "recipes/qwen3_8_flash_next/weight_updates.py",

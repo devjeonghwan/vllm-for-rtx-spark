@@ -151,39 +151,65 @@ class Contracts(unittest.TestCase):
 
     @unittest.skipUnless(SITE, "Set VLLM_RTX_SPARK_SOURCE_DIR for composed-source contracts")
     def test_external_draft_request_context_boundary(self):
-        node = fn(tree(SITE / "vllm/v1/engine/input_processor.py"), "_validate_dflash2_context_budget", "InputProcessor")
         class ValidationError(ValueError):
             def __init__(self, message, **kwargs):
                 super().__init__(message)
+
+        path = SITE / "vllm/v1/engine/input_processor.py"
+        process = fn(tree(path), "process_inputs", "InputProcessor")
+        sampling = next(node.body for node in ast.walk(process) if isinstance(node, ast.If)
+                        and ast.unparse(node.test) == "isinstance(params, SamplingParams)"
+                        and any("draft_limit =" in ast.unparse(statement) for statement in node.body))
+        start = next(i for i, node in enumerate(sampling) if ast.unparse(node).startswith("draft_limit ="))
+        self.assertTrue(any("sampling_params = params.clone()" == ast.unparse(node)
+                            for node in sampling[:start]))
+        admission = compile(ast.Module(body=sampling[start:], type_ignores=[]), "request-admission", "exec")
         scope = {"VLLMValidationError": ValidationError}
-        exec(compile(ast.Module(body=[node], type_ignores=[]), "source-only-request-boundary", "exec"), scope)
-        check = scope[node.name]
-        processor = NS(speculative_config=NS(method="dflash", num_speculative_tokens=7,
-            draft_model_config=NS(architectures=["DFlash2DraftModel"], max_model_len=262144,
-                hf_config=NS(max_position_embeddings=262144))),
-            model_config=NS(architectures=["Qwen4ExpForConditionalGeneration"], max_model_len=409600))
-        for tokens in (3,7):
-            processor.speculative_config.num_speculative_tokens=tokens
-            budget=262144-(tokens+1)
-            check(processor,NS(max_tokens=128),budget-128)
-            with self.assertRaisesRegex(ValidationError,"external draft context limit 262144"):
-                check(processor,NS(max_tokens=129),budget-128)
-        self.assertEqual(processor.model_config.max_model_len,409600)
-        # Existing None resolution happens before the guard; inspect its actual
-        # source order and then execute the same resolved finite request budget.
-        process=ast.unparse(fn(tree(SITE / "vllm/v1/engine/input_processor.py"),"process_inputs","InputProcessor"))
-        self.assertLess(process.index("if sampling_params.max_tokens is None:"),
-                        process.index("self._validate_dflash2_context_budget(sampling_params, prompt_len)"))
-        resolved=processor.model_config.max_model_len-100
-        with self.assertRaises(ValidationError):
-            check(processor,NS(max_tokens=resolved),100)
-        for kind in ("none","mtp","other_target","other_draft"):
-            other=copy.deepcopy(processor)
-            if kind=="none":other.speculative_config=None
-            elif kind=="mtp":other.speculative_config.method="mtp"
-            elif kind=="other_target":other.model_config.architectures=["Qwen3ForCausalLM"]
-            else:other.speculative_config.draft_model_config.architectures=["DFlashDraftModel"]
-            check(other,NS(max_tokens=1000000),1000000)
+        helpers = PROJECT / "src/recipes/qwen3_8_flash_next/context_budget.py"
+        extract_functions(helpers, ["dflash2_context_limit", "apply_dflash2_limit"], scope)
+        draft = NS(architectures=["DFlash2DraftModel"], max_model_len=262144,
+                   hf_config=NS(max_position_embeddings=262144))
+        model = NS(architectures=["Qwen4ExpForConditionalGeneration"], max_model_len=409600)
+        spec = NS(method="dflash", num_speculative_tokens=7, draft_model_config=draft)
+        processor = NS(model_config=model, speculative_config=spec, generation_config_fields={},
+                       renderer=NS(get_eos_token_id=lambda: None), tokenizer=None)
+
+        def resolve(prompt, maximum=None, minimum=0):
+            params = NS(max_tokens=maximum, min_tokens=minimum, trace_decode_token_ids=[],
+                        update_from_generation_config=lambda *args: None)
+            exec(admission, {**scope, "self": processor, "sampling_params": params, "prompt_len": prompt})
+            return params.max_tokens
+
+        with patch.dict(sys.modules, {"vllm.exceptions": NS(VLLMValidationError=ValidationError)}):
+            for tokens in (3, 7):
+                spec.num_speculative_tokens = tokens
+                budget = 262144 - (tokens + 1)
+                self.assertEqual(resolve(500), budget - 500)
+                self.assertEqual(resolve(budget - 128, 128), 128)
+                with self.assertRaisesRegex(ValidationError, "at most 128"):
+                    resolve(budget - 128, 129)
+                with self.assertRaisesRegex(ValidationError, "min_tokens"):
+                    resolve(budget - 128, minimum=129)
+                with self.assertRaisesRegex(ValidationError, "no room for output"):
+                    resolve(budget)
+                self.assertEqual(resolve(budget - 1), 1)
+
+            model.max_model_len = 262144
+            self.assertEqual(resolve(500), 261636)
+            self.assertEqual(resolve(500, 32), 32)
+            draft.hf_config.max_position_embeddings = 8192
+            self.assertEqual(resolve(500), 8192 - 8 - 500)
+            model.max_model_len = 4096
+            self.assertEqual(resolve(500), 4096 - 500)
+            for target_arch, method, draft_arch in (
+                ("Qwen4ExpForConditionalGeneration", "mtp", "DFlash2DraftModel"),
+                ("Qwen3ForCausalLM", "dflash", "DFlash2DraftModel"),
+                ("Qwen4ExpForConditionalGeneration", "dflash", "DFlashDraftModel"),
+            ):
+                model.architectures, spec.method, draft.architectures = [target_arch], method, [draft_arch]
+                self.assertIsNone(scope["dflash2_context_limit"](model, spec))
+            processor.speculative_config = None
+            self.assertEqual(resolve(500), 4096 - 500)
 
     @unittest.skipUnless(SITE, "Set VLLM_RTX_SPARK_SOURCE_DIR for composed-source contracts")
     def test_precise_target_draft_admission(self):
@@ -284,6 +310,37 @@ class Contracts(unittest.TestCase):
 
 
 
+
+
+@unittest.skipUnless(SITE, "Set VLLM_RTX_SPARK_SOURCE_DIR for composed-source contracts")
+class ServingBudgetTests(unittest.TestCase):
+    def test_automatic_and_requested_output_limits(self):
+        class ValidationError(ValueError):
+            def __init__(self, message, **fields):
+                super().__init__(message)
+
+        errors = ModuleType("vllm.exceptions")
+        errors.VLLMValidationError = ValidationError
+        scope = {"VLLMValidationError": ValidationError,
+                 "current_platform": NS(get_max_output_tokens=lambda length: None)}
+        helper = PROJECT / "src/recipes/qwen3_8_flash_next/context_budget.py"
+        with patch.dict(sys.modules, {"vllm.exceptions": errors}):
+            extract_functions(helper, ["apply_dflash2_limit"], scope)
+            api = SITE / "vllm/entrypoints/serve/utils/api_utils.py"
+            resolve = extract_functions(api, ["get_max_tokens"], scope)["get_max_tokens"]
+            limits = {"draft_context_limit": 262136}
+            self.assertEqual(resolve(262144, None, 500, {}, **limits), 261636)
+            self.assertEqual(resolve(262144, None, 500, {"max_tokens": 128}, **limits), 128)
+            self.assertEqual(resolve(262144, 16, 262132, {}, max_tokens_is_default=True, **limits), 4)
+            with self.assertRaises(ValidationError):
+                resolve(262144, 16, 262132, {}, **limits)
+            self.assertEqual(resolve(262144, 261636, 500, {}, **limits), 261636)
+            with self.assertRaises(ValidationError):
+                resolve(262144, 261637, 500, {}, **limits)
+            self.assertEqual(resolve(262144, None, 900, {}, truncate_prompt_tokens=500, **limits), 261636)
+            with self.assertRaises(ValidationError):
+                resolve(262144, None, 262136, {}, **limits)
+            self.assertEqual(resolve(262144, None, 500, {}), 261644)
 
 
 if __name__ == "__main__":

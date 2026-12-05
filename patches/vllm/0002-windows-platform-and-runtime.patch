@@ -963,56 +963,45 @@ index dccc8cba5368718b4cb5a0842680ee7b2c973198..ab50389688c7964f3888d0bc6011b1b1
          await self._send_input(EngineCoreRequestType.ADD, request)
          self._ensure_output_queue_task()
 diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
-index 17e8af5caeeff4056f912440b622f8c3a6babf2e..fee68c7924bb7ed3e022cadc41c3e099fd54d8f1 100644
+index 17e8af5caeeff4056f912440b622f8c3a6babf2e..55923d492d19714afab67279cbb3f42b4a3b7efb 100644
 --- a/vllm/v1/engine/input_processor.py
 +++ b/vllm/v1/engine/input_processor.py
-@@ -494,6 +494,7 @@ class InputProcessor:
+@@ -7,6 +7,10 @@
+ from typing import Any, Literal
+ 
+ import vllm.envs as envs
++from vllm._rtx_spark.recipes.qwen3_8_flash_next.context_budget import (
++    apply_dflash2_limit,
++    dflash2_context_limit,
++)
+ from vllm.config import VllmConfig
+ from vllm.exceptions import VLLMValidationError
+ from vllm.inputs import (
+@@ -473,10 +477,11 @@
+                         parameter="prompt_logprob_token_ids",
+                         value=len(rows),
+                     )
+-            # If unset max tokens, then generate up to the max_model_len.
++            draft_limit = dflash2_context_limit(self.model_config, self.speculative_config)
+             if sampling_params.max_tokens is None:
+-                sampling_params.max_tokens = (
+-                    self.model_config.max_model_len - prompt_len
++                sampling_params.max_tokens = apply_dflash2_limit(
++                    draft_limit, prompt_len, self.model_config.max_model_len - prompt_len,
++                    automatic=True,
+                 )
+                 # min_tokens is not checked while max_tokens is unset.
+                 if sampling_params.min_tokens > sampling_params.max_tokens:
+@@ -494,6 +499,9 @@
                  sampling_params.update_from_tokenizer(self.tokenizer)
              if sampling_params.trace_decode_token_ids:
                  self._normalize_trace_replay_params(sampling_params, prompt_len)
-+            self._validate_dflash2_context_budget(sampling_params, prompt_len)
++            apply_dflash2_limit(
++                draft_limit, prompt_len, sampling_params.max_tokens, automatic=False,
++            )
          else:
              pooling_params = params.clone()
  
-@@ -554,6 +555,38 @@ class InputProcessor:
-             kv_hints=kv_hints,
-         )
- 
-+    def _validate_dflash2_context_budget(self, sampling_params, prompt_len: int) -> None:
-+        """Reject unsupported requests before the fixed external draft can read RoPE OOB.
-+
-+        The new GPU runner does not implement the legacy runner's drafter-max
-+        opt-out. Keep target max_model_len unchanged and preserve the external
-+        draft's trained RoPE. Reserve its fixed bonus-plus-K query lookahead.
-+        This is request admission, not a target-only speculation fallback.
-+        """
-+        spec = self.speculative_config
-+        if spec is None or spec.method != "dflash":
-+            return
-+        if tuple(self.model_config.architectures or ()) != ("Qwen4ExpForConditionalGeneration",):
-+            return
-+        draft = spec.draft_model_config
-+        if draft is None or tuple(draft.architectures or ()) != ("DFlash2DraftModel",):
-+            return
-+        rotary_limit = int(draft.hf_config.max_position_embeddings)
-+        context_limit = min(int(draft.max_model_len), rotary_limit)
-+        query_lookahead = int(spec.num_speculative_tokens) + 1
-+        assert sampling_params.max_tokens is not None
-+        required = prompt_len + sampling_params.max_tokens + query_lookahead
-+        if required > context_limit:
-+            raise VLLMValidationError(
-+                f"Flash-Next DFlash2 request needs {required} positions "
-+                f"(prompt={prompt_len}, max_tokens={sampling_params.max_tokens}, "
-+                f"reserved draft query tokens={query_lookahead}), exceeding the "
-+                f"external draft context limit {context_limit}. Reduce max_tokens "
-+                f"or use a server without external DFlash2. The target's "
-+                f"max_model_len={self.model_config.max_model_len} is unchanged.",
-+                parameter="max_tokens", value=sampling_params.max_tokens,
-+            )
-+
-     def _validate_prompt_len(
-         self,
-         prompt_len: int,
 diff --git a/vllm/v1/engine/utils.py b/vllm/v1/engine/utils.py
 index 4f1be3bacd1c792dcb9c6fdd0c95fb0ae540b069..0c1646e56b4c108230248a3cab168778d8c0dafa 100644
 --- a/vllm/v1/engine/utils.py

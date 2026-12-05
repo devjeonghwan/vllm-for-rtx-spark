@@ -1,0 +1,57 @@
+{
+  "nvidia/Qwen3.8-Flash-Next-FP4-Local": {
+    "revision": "b9ce18a6887e18c089fdea8509a33e63429a3300",
+    "files": {
+      "chat_template.jinja": 8952,
+      "config.json": 75217,
+      "generation_config.json": 202,
+      "merges.txt": 3353259,
+      "model.safetensors.index.json": 47280974,
+      "preprocessor_config.json": 390,
+      "tensors/model-00001-of-00021.safetensors": 5000643504,
+      "tensors/model-00002-of-00021.safetensors": 5002792096,
+      "tensors/model-00003-of-00021.safetensors": 5002927400,
+      "tensors/model-00004-of-00021.safetensors": 5003194672,
+      "tensors/model-00005-of-00021.safetensors": 5003151448,
+      "tensors/model-00006-of-00021.safetensors": 5002892148,
+      "tensors/model-00007-of-00021.safetensors": 5002907708,
+      "tensors/model-00008-of-00021.safetensors": 5003103756,
+      "tensors/model-00009-of-00021.safetensors": 5002976316,
+      "tensors/model-00010-of-00021.safetensors": 5002834136,
+      "tensors/model-00011-of-00021.safetensors": 5002685828,
+      "tensors/model-00012-of-00021.safetensors": 5002912920,
+      "tensors/model-00013-of-00021.safetensors": 5003237060,
+      "tensors/model-00014-of-00021.safetensors": 4845006312,
+      "tensors/model-00015-of-00021.safetensors": 4860574920,
+      "tensors/model-00016-of-00021.safetensors": 4950031028,
+      "tensors/model-00017-of-00021.safetensors": 4950030896,
+      "tensors/model-00018-of-00021.safetensors": 4950030896,
+      "tensors/model-00019-of-00021.safetensors": 4950030904,
+      "tensors/model-00020-of-00021.safetensors": 4950030904,
+      "tensors/model-00021-of-00021.safetensors": 2700016864,
+      "tokenizer.json": 12809320,
+      "tokenizer_config.json": 17928,
+      "video_preprocessor_config.json": 385,
+      "vocab.json": 6722759
+    }
+  },
+  "incoai/Qwen3.8-Flash-Next-DFlash2": {
+    "revision": "a22a1744e85c17364dcc54a6a420af7135d4c7f6",
+    "files": {
+      "config.json": 1236,
+      "model.safetensors": 1206140008
+    }
+  },
+  "RedHatAI/gemma-4-12B-it-FP8-Dynamic": {
+    "revision": "2083adceb2a3df0465e6021e08a7196d21dbbb44",
+    "files": {
+      "chat_template.jinja": 18682,
+      "config.json": 5843,
+      "generation_config.json": 255,
+      "model.safetensors": 15037393456,
+      "processor_config.json": 1382,
+      "tokenizer.json": 32169626,
+      "tokenizer_config.json": 2749
+    }
+  }
+}
