@@ -30,6 +30,7 @@ Set these choices under `additional-config.rtx_spark.optimizations`.
 | `moe_verify_backend` | `inherit` uses the configured MoE backend. `csf` specializes eligible Marlin expert batches of 1–128 rows. | `inherit` |
 | `hc_down_silu_tile` | `8` or `16` columns for the eight-row HC down projection with SiLU. | `8` |
 | `dflash2_adaptive_greedy_batches` | For 2–7 unconstrained greedy requests, select 3 or 7 DFlash2 draft tokens from verified output lengths and step times. | `false` |
+| `dflash2_sampled_c1_head` | `inherit` keeps the configured proposal head. In the DFlash2 + MTP preset, `full` scores the entire draft vocabulary when decoding one request at temperature above zero. | `inherit` |
 
 Target projection overrides require the MBX loader and an MXFP8 linear backend of `b12x` or `auto`.
 The dual-proposer preset requires `input: nvfp4`. CSF verification requires Marlin as the active MoE backend.

@@ -112,16 +112,17 @@ additional-config:
       moe_verify_backend: csf
       hc_down_silu_tile: 16
       dflash2_adaptive_greedy_batches: true
+      dflash2_sampled_c1_head: full
     gdn_single_request_commit: true
     gdn_defer_inplace_commit: true
     dflash2_fp8_linears: true
     dflash2_scheduled_tail: true
     dflash2_confidence_budget: true
     dflash2_verify_cost_us:
-      '1': 45115
-      '3': 51357
-      '6': 61199
-      '7': 62993
+      '1': 40005
+      '3': 46194
+      '6': 56044
+      '7': 56761
     dflash2_native_batch_queries: true
     dflash2_greedy_deep_c16: true
     short_prefill_burst: true

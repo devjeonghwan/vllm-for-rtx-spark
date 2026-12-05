@@ -90,3 +90,46 @@ def short_query(owner, width=3):
     view._draft_tail_lookup = ()
     view._short_query_manager = None
     return view
+
+
+def single_query_graphs(owner, base):
+    """Mirror only the existing exact single-request graph for this physical width."""
+    from vllm.config.compilation import CUDAGraphMode
+
+    if base is None:
+        return None
+    mode = CUDAGraphMode.FULL
+    width = base.decode_query_len
+    keep = [
+        desc for desc in base._capture_descs.get(mode, ())
+        if desc.num_reqs == 1 and desc.num_tokens == desc.uniform_token_count == width
+        and desc.num_active_loras == 0
+    ]
+    if not keep:
+        return None
+    if len(keep) != 1:
+        raise ValueError("Expected a single exact DFlash2 decode graph with no adapters")
+    graphs = type(base)(owner.vllm_config, owner.device, base.cudagraph_mode, decode_query_len=width)
+    graphs._capture_descs = {mode: keep}
+    graphs._candidates = {
+        key: [desc for desc in candidates if desc in keep]
+        for key, candidates in base._candidates.items()
+    }
+    return graphs
+
+
+def sampled_head_query(owner, query, batch, temperatures):
+    """Select the original head for a sampled C1 decode using the worker's current request slot."""
+    if batch.num_reqs != 1 or batch.has_prefill:
+        return query
+    slot = batch.idx_mapping_np[0]
+    if not (0 <= slot < len(temperatures) and temperatures[slot] > 0):
+        return query
+    # A shallow view shares all KV, tokens and realized proposal probabilities.
+    # Keep the head and its graph on the same view for both replay and eager fallback.
+    view = copy(query) if query is owner else query
+    view._use_original_head = True
+    view.query_cudagraph_manager = (
+        owner._sampled_long_graphs if query is owner else owner._sampled_short_graphs
+    )
+    return view

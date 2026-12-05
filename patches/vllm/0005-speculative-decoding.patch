@@ -45,7 +45,7 @@ index d64e51bfa8bfbea005003c4051fc270769a6fcef..4ec211884c435b2f6d24d4418297ebc0
                  "Qwen4Exp speculative decoding supports only its native MTP "
                  "checkpoint and linear n-gram proposers"
 diff --git a/vllm/model_executor/models/qwen3_dflash2.py b/vllm/model_executor/models/qwen3_dflash2.py
-index 861a7c5412eae543c8a112a10f19a0e77dde5ab8..48edda55f7a22438be19643faf3dc22bff5de1ba 100644
+index 861a7c5412eae543c8a112a10f19a0e77dde5ab8..2cfe2ca90a22041350c271b77082635788014fbb 100644
 --- a/vllm/model_executor/models/qwen3_dflash2.py
 +++ b/vllm/model_executor/models/qwen3_dflash2.py
 @@ -86,6 +86,9 @@
@@ -103,7 +103,7 @@ index 861a7c5412eae543c8a112a10f19a0e77dde5ab8..48edda55f7a22438be19643faf3dc22b
                  params_dtype=vllm_config.model_config.dtype,
                  prefix=maybe_prefix(prefix, "candidate_selector"),
              )
-@@ -408,6 +434,11 @@
+@@ -408,6 +434,14 @@
      def compute_candidates(
          self, hidden_states: torch.Tensor
      ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -112,6 +112,9 @@ index 861a7c5412eae543c8a112a10f19a0e77dde5ab8..48edda55f7a22438be19643faf3dc22b
 +            proposal = shared.compute(hidden_states, self.model.candidate_selector.top_k)
 +            if proposal is not None:
 +                return proposal
++        return self.compute_full_candidates(hidden_states)
++
++    def compute_full_candidates(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
          return self.candidate_logits_processor.get_top_k_tokens(
              self.lm_head, hidden_states, self.model.candidate_selector.top_k
          )
@@ -251,7 +254,7 @@ index 5a13441ee8920f86ea6f940afa907fa682cb83b5..f4d8e20704366046c072bc55d9f85524
      def set_attn(
          self,
 diff --git a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
-index bb14621129127a07cc1d266067b89d5cbd87dc1e..b114ccb75e145fc80052ebfbaf07899530e582cc 100644
+index bb14621129127a07cc1d266067b89d5cbd87dc1e..cd843bfa15dcd5a45f951ac4783a09b7c25454b9 100644
 --- a/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
 +++ b/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py
 @@ -21,12 +21,14 @@ def _selector_walk_kernel(
@@ -392,7 +395,7 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..b114ccb75e145fc80052ebfbaf078995
              top_k=self.top_k,
              BLOCK_K=block_k,
              num_warps=1,
-@@ -192,11 +223,148 @@ class DFlash2Speculator(DFlashSpeculator):
+@@ -192,11 +223,173 @@ class DFlash2Speculator(DFlashSpeculator):
      def __init__(self, vllm_config: VllmConfig, device: torch.device):
          super().__init__(vllm_config, device)
          draft_config = self.draft_model_config.hf_config.dflash_config
@@ -414,6 +417,11 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..b114ccb75e145fc80052ebfbaf078995
 +        self._sampled_c1_query = bool(options.get("dflash2_sampled_c1_query_cost_us"))
 +        self._deep_c16 = bool(options.get("dflash2_greedy_deep_c16"))
 +        self._last_physical_query = 0
++        self._sampled_full_head = options.get("dflash2_sampled_c1_head") == "full"
++        self._sampled_temperatures = None
++        self._sampled_long_graphs = None
++        self._sampled_short_graphs = None
++        self._use_original_head = False
 +        self._native_batch_queries = options.get("dflash2_native_batch_queries", False)
 +        self._short_query_manager = None
 +
@@ -423,6 +431,11 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..b114ccb75e145fc80052ebfbaf078995
 +            from vllm._rtx_spark.recipes.qwen3_8_flash_next.dflash_query import init_short_graphs
 +
 +            init_short_graphs(self)
++        if self._sampled_full_head:
++            from vllm._rtx_spark.recipes.qwen3_8_flash_next.dflash_query import single_query_graphs
++
++            self._sampled_long_graphs = single_query_graphs(self, self.query_cudagraph_manager)
++            self._sampled_short_graphs = single_query_graphs(self, self._short_query_manager)
 +
 +    def capture(self):
 +        super().capture()
@@ -432,6 +445,16 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..b114ccb75e145fc80052ebfbaf078995
 +            DFlashSpeculator.capture(short_query(self))
 +            if self._deep_c16:
 +                DFlashSpeculator.capture(short_query(self, 5))
++        if self._sampled_full_head:
++            from copy import copy
++            from vllm._rtx_spark.recipes.qwen3_8_flash_next.dflash_query import short_query
++
++            for short, graphs in ((False, self._sampled_long_graphs), (True, self._sampled_short_graphs)):
++                if graphs is not None:
++                    view = short_query(self) if short else copy(self)
++                    view.query_cudagraph_manager = graphs
++                    view._use_original_head = True
++                    DFlashSpeculator.capture(view)
 +
 +    def _run_model(self, *args, **kwargs):
 +        if self.num_speculative_steps in (3, 5) and self._native_batch_queries:
@@ -502,6 +525,11 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..b114ccb75e145fc80052ebfbaf078995
 +            from vllm._rtx_spark.recipes.qwen3_8_flash_next.dflash_query import short_query
 +
 +            query = short_query(self, requested)
++        temperatures = getattr(self, "_sampled_temperatures", None)
++        if temperatures is not None and not dummy_run and not is_profile:
++            from vllm._rtx_spark.recipes.qwen3_8_flash_next.dflash_query import sampled_head_query
++
++            query = sampled_head_query(self, query, input_batch, temperatures)
 +        manager = query.query_cudagraph_manager
 +        query_width = query.num_query_per_req
 +        exact = False
@@ -542,7 +570,7 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..b114ccb75e145fc80052ebfbaf078995
      def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
          # fp32 so the walk and the rejection that checks it read the same
          # distribution; -inf because the cache kernel writes only the K
-@@ -219,15 +387,16 @@ class DFlash2Speculator(DFlashSpeculator):
+@@ -219,15 +412,17 @@ class DFlash2Speculator(DFlashSpeculator):
              num_tokens_across_dp,
              cudagraph_runtime_mode,
          )
@@ -550,21 +578,24 @@ index bb14621129127a07cc1d266067b89d5cbd87dc1e..b114ccb75e145fc80052ebfbaf078995
 -        hidden_states = last_hidden_states[self.sample_indices[:num_sample]].view(
 -            num_reqs, self.num_speculative_steps, -1
 -        )
+-        candidate_ids, unary_logits = self.model.compute_candidates(
+-            hidden_states.flatten(0, 1)
 +        active_steps = self._draft_tail_active_steps(num_reqs)
 +        num_sample = num_reqs * active_steps
 +        indices = self.sample_indices[:num_reqs * self.num_speculative_steps].view(
 +            num_reqs, self.num_speculative_steps)[:, :active_steps].reshape(-1)
 +        hidden_states = last_hidden_states[indices].view(num_reqs, active_steps, -1)
-         candidate_ids, unary_logits = self.model.compute_candidates(
-             hidden_states.flatten(0, 1)
++        compute_candidates = (
++            self.model.compute_full_candidates if self._use_original_head else self.model.compute_candidates
          )
++        candidate_ids, unary_logits = compute_candidates(hidden_states.flatten(0, 1))
          candidate_ids = candidate_ids.view(
 -            num_reqs, self.num_speculative_steps, self.top_k
 +            num_reqs, active_steps, self.top_k
          )
          unary_logits = unary_logits.view_as(candidate_ids)
          scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
-@@ -235,13 +404,16 @@ class DFlash2Speculator(DFlashSpeculator):
+@@ -235,13 +430,16 @@ class DFlash2Speculator(DFlashSpeculator):
              candidate_ids,
              scores,
              num_reqs,

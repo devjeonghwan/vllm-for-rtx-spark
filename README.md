@@ -100,8 +100,8 @@ Decode tok/s at one and five concurrent streams. Five-stream results are aggrega
 
 | Source | Profile | Device | Code ×1 (tok/s) | Prose ×1 (tok/s) | Code ×5 (tok/s) | Prose ×5 (tok/s) |
 |---|---|---|---:|---:|---:|---:|
-| This project | DFlash2 + MTP (performance) | ProArt P14 | **116.65** | 71.88 | 261.32 | 178.99 |
-| This project | DFlash2 + MTP (default) | ProArt P14 | 115.78 | **74.41** | **261.45** | **180.59** |
+| This project | DFlash2 + MTP (performance) | ProArt P14 | **116.65** | 72.41 | **266.05** | **182.88** |
+| This project | DFlash2 + MTP (default) | ProArt P14 | 115.78 | **74.41** | 261.45 | 180.59 |
 | TensorFold 1.2.7-win1 | MTP, FP8 KV | ProArt P14 | 95.61 | 65.07 | 196.79 | 154.82 |
 | TensorFold 1.2.7-win1 | MTP, FP8 KV | ProArt GR1X[^community-gr1x] | 98.6 | 68.2 | 211.1 | 162.9 |
 
@@ -111,7 +111,7 @@ Decode tok/s at one and five concurrent streams. Five-stream results are aggrega
 
 | Model | Concurrency | Mixed tok/s | Code tok/s | JSON schema tok/s | Prose tok/s |
 |---|---:|---:|---:|---:|---:|
-| Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (performance) | 1 | 75.59 | 67.89 | 47.23 | 45.04 |
+| Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (performance) | 1 | 81.31 | 67.89 | 53.45 | 45.04 |
 | Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (performance) | 16 | 250.89 | 323.29 | 267.14 | 241.93 |
 | Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (default) | 1 | 79.08 | 66.70 | 48.84 | 43.29 |
 | Qwen3.8-Flash-Next-FP4-Local, DFlash2 + MTP (default) | 16 | 239.26 | 313.24 | 256.73 | 233.44 |

@@ -69,6 +69,10 @@ class ProfileTests(unittest.TestCase):
         options["moe_verify_backend"] = "csf"
         options["hc_down_silu_tile"] = 16
         options["dflash2_adaptive_greedy_batches"] = True
+        options["dflash2_sampled_c1_head"] = "full"
+        default["additional-config"]["rtx_spark"]["dflash2_verify_cost_us"] = {
+            "1": 40005, "3": 46194, "6": 56044, "7": 56761,
+        }
         self.assertEqual(performance, default)
 
     def test_fast_mtp_uses_the_measured_standalone_profile(self):

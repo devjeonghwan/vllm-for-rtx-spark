@@ -1,6 +1,7 @@
 """CPU contracts for changing the physical query geometry with one DFlash2 model."""
 import ast
 import importlib.util
+import runpy
 import sys
 import unittest
 from types import SimpleNamespace as NS, ModuleType
@@ -76,6 +77,11 @@ class PhysicalQueryTests(unittest.TestCase):
             for manager, rows in ((owner._short_query_manager, 4), (owner.query_cudagraph_manager, 8)):
                 desc = manager.dispatch(size, size * rows, rows)
                 self.assertEqual((desc.cg_mode, desc.num_reqs, desc.num_tokens), (graph.Mode.FULL, size, size * rows))
+        for base, width in ((owner._short_query_manager, 4), (owner.query_cudagraph_manager, 8)):
+            sampled = geometry.single_query_graphs(owner, base)
+            self.assertEqual(len(sampled._capture_descs[graph.Mode.FULL]), 1)
+            self.assertEqual(sampled.dispatch(1, width, width).cg_mode, graph.Mode.FULL)
+            self.assertNotEqual(sampled.dispatch(2, 2 * width, width).cg_mode, graph.Mode.FULL)
         owner._deep_c16 = True
         owner.query_cudagraph_manager = Manager(config, None, graph.Mode.DECODE_ONLY, 8)
         geometry.init_short_graphs(owner)
@@ -146,6 +152,45 @@ class PhysicalQueryTests(unittest.TestCase):
 
 
 class SelectorAndSlotTests(unittest.TestCase):
+    def test_sampled_full_head_requires_effective_32_candidate_selector(self):
+        runpy.run_path(str(ROOT / "scripts/load_source_package.py"))["load"]()
+        from _rtx_spark.recipes.qwen3_8_flash_next import _validate_options, validate
+
+        options = {"dual_draft_cache": True, "target_attention_projections": {"input": "nvfp4"},
+                   "dflash2_sampled_c1_head": "full"}
+        with self.assertRaisesRegex(ValueError, "dflash2_selector_top_k: 32"):
+            _validate_options(dict(options, dflash2_selector_top_k=16))
+        checkpoint = NS(architectures=["DFlash2DraftModel"], dflash_config={"selector_top_k": 16})
+        parallel = NS(**dict.fromkeys(("tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size",
+                                       "prefill_context_parallel_size", "decode_context_parallel_size"), 1))
+        config = NS(load_format="mbx", parallel_config=parallel,
+                    model_config=NS(hf_config=NS(architectures=["Qwen4ExpForConditionalGeneration"])),
+                    speculative_config=NS(method="dflash", draft_model_config=NS(hf_config=checkpoint)))
+        with self.assertRaisesRegex(ValueError, "dflash2_selector_top_k: 32"):
+            validate(config, options)
+        validate(config, dict(options, dflash2_selector_top_k=32))
+        checkpoint.dflash_config["selector_top_k"] = 32
+        validate(config, options)
+
+    def test_single_sampled_head_uses_live_slot_only_on_decode(self):
+        rows = [0.0, 0.7]
+        batch = NS(num_reqs=1, has_prefill=False, idx_mapping_np=[1])
+        owner = NS(_sampled_long_graphs=object(), _sampled_short_graphs=object(),
+                   _use_original_head=False, query_cudagraph_manager=object(), draft_logits=object())
+        full = geometry.sampled_head_query(owner, owner, batch, rows)
+        self.assertTrue(full._use_original_head)
+        self.assertIs(full.query_cudagraph_manager, owner._sampled_long_graphs)
+        self.assertIs(full.draft_logits, owner.draft_logits)
+        self.assertFalse(owner._use_original_head)
+        short = NS()
+        self.assertIs(geometry.sampled_head_query(owner, short, batch, rows), short)
+        self.assertIs(short.query_cudagraph_manager, owner._sampled_short_graphs)
+        for size, prefill, slot in ((1, True, 1), (2, False, 1), (1, False, -1), (1, False, 2)):
+            skipped = NS(num_reqs=size, has_prefill=prefill, idx_mapping_np=[slot])
+            self.assertIs(geometry.sampled_head_query(owner, owner, skipped, rows), owner)
+        rows[1] = 0.0
+        self.assertIs(geometry.sampled_head_query(owner, owner, batch, rows), owner)
+
     def test_selector_and_realized_cache_width_share_configuration(self):
         config = NS(additional_config={"rtx_spark": {}})
         checkpoint = {"selector_top_k": 16, "other_top_k": 8}

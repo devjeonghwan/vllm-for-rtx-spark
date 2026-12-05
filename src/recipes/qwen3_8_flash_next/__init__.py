@@ -40,6 +40,13 @@ def _validate_options(options, arguments=None):
             raise ValueError("dflash2_verify_cost_us requires dflash2_confidence_budget")
     if resolved["dflash2_confidence_budget"] and not resolved.get("dflash2_verify_cost_us"):
         raise ValueError("dflash2_confidence_budget requires dflash2_verify_cost_us")
+    head = resolved["dflash2_sampled_c1_head"]
+    if head not in ("inherit", "full"):
+        raise ValueError("dflash2_sampled_c1_head must be inherit or full")
+    if head == "full" and not resolved.get("dual_draft_cache"):
+        raise ValueError("dflash2_sampled_c1_head: full requires the DFlash2 + MTP shared proposal head")
+    if head == "full" and resolved.get("dflash2_selector_top_k", 32) != 32:
+        raise ValueError("dflash2_sampled_c1_head: full requires dflash2_selector_top_k: 32")
     if resolved["dflash2_native_batch_queries"] and not resolved["dflash2_scheduled_tail"]:
         raise ValueError("dflash2_native_batch_queries requires dflash2_scheduled_tail")
     if resolved["dflash2_greedy_deep_c16"] and not resolved["dflash2_native_batch_queries"]:
@@ -257,6 +264,7 @@ OPTIONS = (
     Option("dflash2_sampled_c1_query_cost_us", dict),
     Option("dflash2_scheduled_tail", bool, False),
     Option("dflash2_native_batch_queries", bool, False),
+    Option("dflash2_sampled_c1_head", str, "inherit"),
     Option("dflash2_greedy_deep_c16", bool, False),
     Option("dflash2_adaptive_greedy_batches", bool, False),
     Option("short_prefill_burst", bool, False),
@@ -356,6 +364,13 @@ def validate(config, options):
                 or any(not any(start <= n <= end and width == 7 for start, end, width in schedule)
                        for n in range(2, 8))):
             raise ValueError("dflash2_adaptive_greedy_batches requires full decode graphs and K7 for batches 2–7")
+    if resolved["dflash2_sampled_c1_head"] == "full":
+        _validate_dflash_config(config, True, "dflash2_sampled_c1_head")
+        if "dflash2_selector_top_k" not in resolved:
+            checkpoint = speculative.draft_model_config.hf_config.dflash_config
+            if int(checkpoint["selector_top_k"]) != 32:
+                raise ValueError("dflash2_sampled_c1_head: full requires dflash2_selector_top_k: 32 "
+                                 "when the draft checkpoint has a different selector_top_k")
     costs = resolved.get("dflash2_verify_cost_us")
     if costs:
         _validate_dflash_config(config, True, "dflash2_verify_cost_us")
