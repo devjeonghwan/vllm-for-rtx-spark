@@ -28,15 +28,23 @@ def handle_idle_input(engine, message, add_type):
         return
     messages = [message]
     backlogged = not engine.input_queue.empty()
-    deadline = perf_counter_ns() + 3_000_000
-    ready = 1
     typed = getattr(engine, "_ingress_typed_ready", False)
     first_request = message[1][0]
+    # A second HTTP request can still be tokenizing. Start the first long
+    # prefill immediately if the prefixes are independent and this owner has
+    # no prior long prefix for the late arrival to reuse.
+    wait_for_long_peer = (typed and getattr(engine, "_cohort_owner", "dflash") == "dflash"
+                          and first_request.num_prompt_tokens >= 2048)
+    history = getattr(engine.scheduler, "_cohort_cache_history", None)
+    independent = (wait_for_long_peer and getattr(first_request, "rtx_independent_peers", False)
+                   and not (history and history.has_long_prefix))
+    deadline = perf_counter_ns() + (20_000_000 if wait_for_long_peer else 3_000_000)
+    requests = [first_request]
+    scopes = {getattr(first_request, "rtx_frontend_scope", 0) // 2}
     all_greedy = is_unconstrained_greedy(first_request)
-    first_scope = getattr(first_request, "rtx_frontend_scope", 0) // 2
-    while len(messages) < 16 and ready < 2 and not typed:
+    while len(messages) < 16:
         try:
-            if backlogged:
+            if backlogged or independent or len(requests) >= 2:
                 next_message = engine.input_queue.get_nowait()
             else:
                 remaining = deadline - perf_counter_ns()
@@ -55,14 +63,18 @@ def handle_idle_input(engine, message, add_type):
         # Expanded outputs from one public request have one scope. Unknown
         # non-HTTP admissions keep their ordinary per-message FIFO semantics.
         scope = getattr(req, "rtx_frontend_scope", 0) // 2
-        ready += int(not scope or not first_scope or first_scope != scope)
+        if not scope or scope not in scopes:
+            requests.append(req)
+            scopes.add(scope)
     # Concurrent plain greedy requests can share the parallel DFlash verifier.
-    engine._cohort_gather_owner = "mtp" if typed or (ready >= 2 and not all_greedy) else "dflash"
+    engine._cohort_gather_owner = "mtp" if typed or (len(requests) >= 2 and not all_greedy) else "dflash"
+    engine._cohort_peers = tuple(requests[1:])
     try:
         for kind, data in messages:
             engine._handle_client_request(kind, data)
     finally:
         engine._cohort_gather_owner = None
+        engine._cohort_peers = ()
 
 
 def _shared_branch_geometry(scheduler):
@@ -102,10 +114,11 @@ def switch_before_admission(engine, request):
     if wanted == owner or active(engine):
         return
     scheduler = engine.scheduler
-    if owner == "dflash" and wanted == "mtp":
-        from .cache_affinity import keep_warm_owner
-        if keep_warm_owner(scheduler, request):
-            return
+    from .cache_affinity import keep_warm_owner
+    peers = getattr(engine, "_cohort_peers", ())
+    demand = max(1 + len(peers), 2 if getattr(engine, "_ingress_typed_ready", False) else 1)
+    if keep_warm_owner(scheduler, request, peers, owner=owner, demand=demand):
+        return
     if scheduler.connector is not None or scheduler.ec_connector is not None:
         raise RuntimeError("Dual admission requires local prefix blocks")
     rpc = engine.model_executor.collective_rpc

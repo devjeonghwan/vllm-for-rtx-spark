@@ -530,7 +530,7 @@ index ec5b2d96ff7faa1e40ffc7909d5c733348413d25..b355fd0c479c44f03e271eef542cfb70
      def _replace_executor(self) -> None:
          """Replace the inner render pool after a stuck worker.
 diff --git a/vllm/renderers/online_renderer.py b/vllm/renderers/online_renderer.py
-index b4e3fc6c46666bd012e39302f6ea328f2aa641b1..7fde1a2b168bdd1e71b8cddb3a0e8f7c869d8624 100644
+index b4e3fc6c46666bd012e39302f6ea328f2aa641b1..176fd4e0ff6d98bf38e644bf974fe4fd04680f29 100644
 --- a/vllm/renderers/online_renderer.py
 +++ b/vllm/renderers/online_renderer.py
 @@ -1,5 +1,6 @@
@@ -540,15 +540,22 @@ index b4e3fc6c46666bd012e39302f6ea328f2aa641b1..7fde1a2b168bdd1e71b8cddb3a0e8f7c
  import time
  from collections.abc import Sequence
  from dataclasses import dataclass
-@@ -238,6 +239,7 @@ class OnlineRenderer:
+@@ -238,6 +239,14 @@ class OnlineRenderer:
          validation and ``adjust_request`` still run and the output is
          detokenized (text-out).
          """
-+        frontend_routing_hint.enter_renderer(request)
++        frontend_routing_hint.enter_renderer(
++            request,
++            # vLLM includes the Cohere format default for Qwen too.
++            standard_chat_template=self.chat_template is None and (
++                not self.default_chat_template_kwargs
++                or self.default_chat_template_kwargs == {"cohere_format": "cmd4"}
++            ),
++        )
          tokenizer = self.renderer.tokenizer
  
          tool_parser = self.parser.tool_parser_cls if self.parser is not None else None
-@@ -596,6 +598,7 @@ class OnlineRenderer:
+@@ -596,6 +605,7 @@ class OnlineRenderer:
          Called directly by render_completion_request and delegated to by
          OpenAIServingCompletion.render_completion_request after its engine-aware checks.
          """

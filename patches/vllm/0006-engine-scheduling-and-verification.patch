@@ -54,7 +54,7 @@ index 9ad0d4e65865cfb4b4299cece2d1ccc2ea54c52a..2c6919193cfb3fa17ab6f7292b777299
      # Deprecated: cascade attention has been removed, so this is always empty.
      # Kept for out-of-tree schedulers and workers.
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9b21f8860 100644
+index cec96d2a49235fdade2768c427f1cff7868c6026..6cdf8a0d20c6194cf487422dbe9f7718ad921a63 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
 @@ -81,6 +81,24 @@ from vllm.v1.utils import record_function_or_nullcontext
@@ -82,11 +82,15 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
  class Scheduler(SchedulerInterface):
      def __init__(
          self,
-@@ -94,6 +112,11 @@ class Scheduler(SchedulerInterface):
+@@ -94,6 +112,15 @@ class Scheduler(SchedulerInterface):
          log_stats: bool = False,
      ) -> None:
          self.vllm_config = vllm_config
 +        qwen_options = (vllm_config.additional_config or {}).get("rtx_spark", {})
++        self._cache_affinity = None
++        if qwen_options.get("dual_draft_cache") and qwen_options.get("model") == "qwen3.8-flash-next":
++            from vllm._rtx_spark import cache_affinity
++            self._cache_affinity = cache_affinity
 +        self._rtx_short_prefill_burst = (
 +            qwen_options.get("model") == "qwen3.8-flash-next"
 +            and qwen_options.get("short_prefill_burst", False)
@@ -94,7 +98,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
          self.scheduler_config = vllm_config.scheduler_config
          self.cache_config = vllm_config.cache_config
          self.lora_config = vllm_config.lora_config
-@@ -304,6 +327,16 @@ class Scheduler(SchedulerInterface):
+@@ -304,6 +331,16 @@ class Scheduler(SchedulerInterface):
          )
          self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
          self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
@@ -111,7 +115,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
          self.dynamic_sd_lookup: list[int] | None = None
          if speculative_config is not None:
              if speculative_config.num_speculative_tokens_per_batch_size:
-@@ -314,7 +347,10 @@ class Scheduler(SchedulerInterface):
+@@ -314,7 +351,10 @@ class Scheduler(SchedulerInterface):
                  )
              self.use_eagle = speculative_config.use_eagle()
              self.use_eagle_block_drop = speculative_config.use_eagle_block_drop()
@@ -123,7 +127,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
                  logger.warning(
                      "EAGLE trailing prefix-cache block dropping is disabled. "
                      "This is experimental and may affect speculative-token "
-@@ -374,6 +410,21 @@ class Scheduler(SchedulerInterface):
+@@ -374,6 +414,21 @@ class Scheduler(SchedulerInterface):
  
          self.has_mamba_layers = kv_cache_config.has_mamba_layers
          self.needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
@@ -145,7 +149,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
          self.need_mamba_block_aligned_split = (
              self.has_mamba_layers and self.cache_config.mamba_cache_mode == "align"
          )
-@@ -460,13 +511,21 @@ class Scheduler(SchedulerInterface):
+@@ -460,13 +515,21 @@ class Scheduler(SchedulerInterface):
              + num_new_local_computed_tokens
              + num_external_computed_tokens
          )
@@ -168,7 +172,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
          # The last block-aligned position whose state can be cached. With
          # Eagle, FullAttn prunes the last matching block, so back off one
          # block to avoid a Mamba cache miss.
-@@ -497,6 +556,8 @@ class Scheduler(SchedulerInterface):
+@@ -497,6 +560,8 @@ class Scheduler(SchedulerInterface):
                  checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
              )
          )
@@ -177,7 +181,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
          if use_internal_checkpoint:
              last_cache_position = 0
          # Invariant: slot p holds the state after exactly (p + 1) * block_size
-@@ -536,6 +597,8 @@ class Scheduler(SchedulerInterface):
+@@ -536,6 +601,8 @@ class Scheduler(SchedulerInterface):
              else block_floored
          )
          stops = (
@@ -186,7 +190,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
              # Same invariant: a chunk starting mid-block stops at the boundary
              # rather than running past it.
              next_block_boundary
-@@ -558,6 +621,11 @@ class Scheduler(SchedulerInterface):
+@@ -558,6 +625,11 @@ class Scheduler(SchedulerInterface):
      def _get_local_prefix_cache_hit(
          self, request: Request
      ) -> tuple[KVCacheBlocks, int, int, bool]:
@@ -198,7 +202,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
          connector = self.connector
          if connector is not None and connector.supports_divergent_local_hybrid_hits:
              return self.kv_cache_manager.get_computed_blocks_for_connector(request)
-@@ -1489,6 +1557,17 @@ class Scheduler(SchedulerInterface):
+@@ -1489,6 +1561,17 @@ class Scheduler(SchedulerInterface):
                  len(num_scheduled_tokens)
              ]
  
@@ -216,7 +220,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
          scheduled_encoder_input_stats = None
          if (
              self.log_stats
-@@ -1518,6 +1597,7 @@ class Scheduler(SchedulerInterface):
+@@ -1518,6 +1601,7 @@ class Scheduler(SchedulerInterface):
              kv_cache_block_copies=pending_kv_cache_block_copies,
              kv_connector_block_state=kv_connector_block_state,
              num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
@@ -224,7 +228,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
              ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
          )
  
-@@ -2040,6 +2120,7 @@ class Scheduler(SchedulerInterface):
+@@ -2040,6 +2124,7 @@ class Scheduler(SchedulerInterface):
          kv_connector_output = model_runner_output.kv_connector_output
          ec_connector_output = model_runner_output.ec_connector_output
          cudagraph_stats = model_runner_output.cudagraph_stats
@@ -232,7 +236,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
  
          # Every GPU write enqueued by this and earlier steps has completed, so it is
          # safe to return deferred-free blocks to the pool.
-@@ -2072,6 +2153,10 @@ class Scheduler(SchedulerInterface):
+@@ -2072,6 +2157,10 @@ class Scheduler(SchedulerInterface):
          # NOTE(woosuk): As len(num_scheduled_tokens) can be up to 1K or more,
          # the below loop can be a performance bottleneck. We should do our best
          # to avoid expensive operations inside the loop.
@@ -243,7 +247,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
          stopped_running_reqs: set[Request] = set()
          stopped_preempted_reqs: set[Request] = set()
          for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
-@@ -2107,6 +2192,7 @@ class Scheduler(SchedulerInterface):
+@@ -2107,6 +2196,7 @@ class Scheduler(SchedulerInterface):
                  sampled_token_ids[req_index] if sampled_token_ids else []
              )
  
@@ -251,7 +255,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
              scheduled_spec_token_ids = (
                  scheduler_output.scheduled_spec_decode_tokens.get(req_id)
              )
-@@ -2117,6 +2203,16 @@ class Scheduler(SchedulerInterface):
+@@ -2117,6 +2207,16 @@ class Scheduler(SchedulerInterface):
                  num_sampled = self.num_sampled_tokens_per_step
                  num_accepted = max(len(generated_token_ids) - num_sampled, 0)
                  num_rejected = num_draft_tokens - num_accepted
@@ -268,7 +272,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
                  # Rejections roll back num_computed_tokens (and, under async
                  # scheduling, num_output_placeholders, which covers the spec
                  # tokens). A stale rejection count predates the preemption
-@@ -2130,7 +2226,7 @@ class Scheduler(SchedulerInterface):
+@@ -2130,7 +2230,7 @@ class Scheduler(SchedulerInterface):
                      spec_decoding_stats,
                      num_draft_tokens=num_draft_tokens,
                      num_accepted_tokens=num_accepted,
@@ -277,7 +281,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
                      request_id=req_id,
                  )
                  if request.spec_decode_metrics is not None:
-@@ -2138,10 +2234,8 @@ class Scheduler(SchedulerInterface):
+@@ -2138,10 +2238,8 @@ class Scheduler(SchedulerInterface):
                      # count, mirroring make_spec_decoding_stats; the accepted
                      # bucket (j) is unaffected.
                      adj_draft_tokens = num_draft_tokens
@@ -290,7 +294,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
                      request.spec_decode_metrics.observe(
                          num_draft_tokens=adj_draft_tokens,
                          num_accepted=num_accepted,
-@@ -2196,6 +2290,19 @@ class Scheduler(SchedulerInterface):
+@@ -2196,6 +2294,19 @@ class Scheduler(SchedulerInterface):
                  request.resumable = False
                  stopped = True
  
@@ -310,7 +314,7 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
              routed_experts = None
              should_emit_output = bool(
                  new_token_ids or pooler_output is not None or stopped
-@@ -2290,6 +2397,10 @@ class Scheduler(SchedulerInterface):
+@@ -2290,6 +2401,10 @@ class Scheduler(SchedulerInterface):
                  assert not prompt_logprobs_tensors
                  assert prompt_token_id_logprobs is None
  
@@ -321,7 +325,18 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
          # Remove the stopped requests from the running and waiting queues.
          if stopped_running_reqs:
              self.running = remove_all(self.running, stopped_running_reqs)
-@@ -2767,6 +2878,10 @@ class Scheduler(SchedulerInterface):
+@@ -2716,6 +2831,10 @@ class Scheduler(SchedulerInterface):
+     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+         assert request.is_finished()
+ 
++        if self._cache_affinity is not None and request.status in (
++            RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED
++        ):
++            self._cache_affinity.remember_completion(self, request)
+         if self.aux_output_connector is not None:
+             self.aux_output_connector.request_finished(request)
+         self._inflight_prefills.discard(request)
+@@ -2767,6 +2886,10 @@ class Scheduler(SchedulerInterface):
          """Free the request's KV blocks, deferring the return to the block
          pool when an in-flight GPU step may still write them.
          """
@@ -332,10 +347,12 @@ index cec96d2a49235fdade2768c427f1cff7868c6026..431ecc0d605d8b28a20ebfef4ded73e9
          if self._request_blocks_can_be_freed(request):
              self.kv_cache_manager.free(request)
              return
-@@ -2866,6 +2981,11 @@ class Scheduler(SchedulerInterface):
+@@ -2866,6 +2989,13 @@ class Scheduler(SchedulerInterface):
              self.prev_step_scheduled_req_ids.clear()
  
          reset_successful = self.kv_cache_manager.reset_prefix_cache()
++        if reset_successful and self._cache_affinity is not None:
++            self._cache_affinity.clear_residents(self)
 +        if reset_successful and getattr(self, "_shared_branch_history", None) is not None:
 +            self._shared_branch_history.recent.clear()
 +            if hasattr(self._shared_branch_history, "_closed_chat_recent"):
@@ -361,7 +378,7 @@ index 22169b1fda93861db267ea73be64637a3f5bc17e..3e9892d6034b86c1ab41d7c8b8bf5eb3
      def with_kv_conn_output_only(
          kv_connector_output: KVConnectorOutput | None,
 diff --git a/vllm/v1/request.py b/vllm/v1/request.py
-index 4b1b9ecc2eede6347d839ef52683f3d40a306af5..ec92a7ca04b2cecb24205a2a506fe6afb54bcb23 100644
+index 4b1b9ecc2eede6347d839ef52683f3d40a306af5..87790f9dd7c789601751be9655054b9d542a2487 100644
 --- a/vllm/v1/request.py
 +++ b/vllm/v1/request.py
 @@ -246,7 +246,7 @@ class Request:
@@ -373,11 +390,12 @@ index 4b1b9ecc2eede6347d839ef52683f3d40a306af5..ec92a7ca04b2cecb24205a2a506fe6af
              request_id=request.request_id,
              client_index=request.client_index,
              prompt_token_ids=request.prompt_token_ids,
-@@ -268,6 +268,8 @@ class Request:
+@@ -268,6 +268,9 @@ class Request:
              reasoning_parser_kwargs=request.reasoning_parser_kwargs,
              abort_immediately=request.abort_immediately,
          )
 +        result.rtx_frontend_scope = request.rtx_frontend_scope
++        result.rtx_independent_peers = request.rtx_independent_peers
 +        return result
  
      def append_output_token_ids(

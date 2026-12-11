@@ -779,14 +779,15 @@ index 7d4f2d5a2b44fd0d104c0ae0415a4f46d000bf18..ed180651ef280478e60dda27696135a6
                  lookup_length = min(
                      max_cache_hit_length + eagle_margin,
 diff --git a/vllm/v1/engine/__init__.py b/vllm/v1/engine/__init__.py
-index 1b14b08246aa4265849eb8ac393efbad3e741a6b..93d2d3a91ec989c3c53106f6db5537fcd1823ebe 100644
+index 1b14b08246aa4265849eb8ac393efbad3e741a6b..b25ad11a4321785400529537db19a7e90bc5831b 100644
 --- a/vllm/v1/engine/__init__.py
 +++ b/vllm/v1/engine/__init__.py
-@@ -159,6 +159,7 @@ class EngineCoreRequest(
+@@ -159,6 +159,8 @@ class EngineCoreRequest(
  
      session_id: str | None = None
      kv_hints: KvHintsEnvelope | None = None
 +    rtx_frontend_scope: int = 0
++    rtx_independent_peers: bool = False
  
      @property
      def params(self) -> SamplingParams | PoolingParams:

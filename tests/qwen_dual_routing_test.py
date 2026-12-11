@@ -2,7 +2,7 @@
 
 from collections import deque
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 import runpy
 from types import SimpleNamespace as NS
 import unittest
@@ -11,13 +11,13 @@ from unittest.mock import Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 runpy.run_path(ROOT / "scripts/load_source_package.py")["load"]()
-from _rtx_spark import dual_cohort, inactive_swa, ingress_handoff
+from _rtx_spark import cache_affinity, dual_cohort, inactive_swa, ingress_handoff
 
 
-def add(request_id, temperature=0, *, scope=0, structured=False):
+def add(request_id, temperature=0, *, scope=0, structured=False, prompt_tokens=32):
     params = NS(temperature=temperature, structured_outputs=object() if structured else None)
     request = NS(request_id=request_id, sampling_params=params, use_structured_output=structured,
-                 abort_immediately=False, rtx_frontend_scope=scope)
+                 abort_immediately=False, rtx_frontend_scope=scope, num_prompt_tokens=prompt_tokens)
     return "ADD", (request, 0)
 
 
@@ -76,6 +76,27 @@ class DualRoutingTest(unittest.TestCase):
         engine.dispatch(*expanded)
         self.assertEqual(engine.admissions, [(msg, "dflash", False) for msg in expanded])
 
+    def test_typed_burst_prices_all_available_independent_admissions_before_switch(self):
+        engine = Engine()
+        msgs = [add("cold", 1, scope=3), add("expanded", 1, scope=2),
+                add("warm", 1, scope=4), add("third", 1, scope=6)]
+        after = add("behind-control", 1, scope=8)
+        cancel = ("ABORT", ["other"])
+        def admit(kind, data):
+            if kind == "ADD":
+                dual_cohort.switch_before_admission(engine, data[0])
+                engine.scheduler.requests[data[0].request_id] = data[0]
+            engine.admissions.append((kind, data))
+        engine._handle_client_request = admit
+        with patch.object(cache_affinity, "keep_warm_owner", return_value=True) as retain:
+            engine.dispatch(*msgs, cancel, after)
+        retain.assert_called_once_with(engine.scheduler, msgs[0][1][0],
+                                       (msgs[2][1][0], msgs[3][1][0]), owner="dflash", demand=3)
+        engine.reset_prefix_cache.assert_not_called()
+        self.assertEqual(engine.admissions, [*msgs, cancel])
+        self.assertEqual(engine.input_queue.get_nowait(), after)
+        self.assertFalse(engine._cohort_peers)
+
     def test_sampled_http_hint_survives_the_fence_and_is_scoped_to_admission(self):
         engine = Engine()
         engine.scheduler.finished_req_ids.add("last")
@@ -86,6 +107,35 @@ class DualRoutingTest(unittest.TestCase):
         ingress_handoff.resume(engine, dual_cohort.handle_idle_input)
         self.assertEqual(engine.admissions, [(msg, "mtp", True)])
         self.assertFalse(engine._ingress_typed_ready)
+
+    def test_wait_for_tokenizing_peer_only_on_hinted_long_dflash_handoff(self):
+        peer = add("peer", 1, scope=4, prompt_tokens=8192)
+        def delayed_peer(block=True, timeout=None):
+            if timeout is not None and timeout >= 0.012:
+                return peer
+            raise Empty
+        for owner, length, scope, expected in (
+            ("dflash", 8192, 3, True), ("dflash", 64, 3, False),
+            ("mtp", 8192, 3, False), ("dflash", 8192, 2, False),
+        ):
+            with self.subTest(owner=owner, length=length, scope=scope):
+                engine = Engine(owner)
+                first = add("first", 1, scope=scope, prompt_tokens=length)
+                with patch.object(engine.input_queue, "get", side_effect=delayed_peer):
+                    engine.dispatch(first)
+                self.assertEqual([m for m, _, _ in engine.admissions], [first, peer] if expected else [first])
+
+    def test_independent_prefill_waits_only_if_a_prior_prefix_may_be_reused(self):
+        first = add("first", 1, scope=3, prompt_tokens=8192)
+        first[1][0].rtx_independent_peers = True
+        for prior in (False, True):
+            with self.subTest(prior=prior):
+                engine = Engine()
+                engine.scheduler._cohort_cache_history = NS(has_long_prefix=prior)
+                with patch.object(engine.input_queue, "get", side_effect=Empty) as get:
+                    engine.dispatch(first)
+                self.assertEqual(any("timeout" in c.kwargs for c in get.call_args_list), prior)
+                self.assertEqual(engine.admissions, [(first, "mtp", True)])
 
     def test_control_message_stops_gather_without_overtaking_it(self):
         engine = Engine()
