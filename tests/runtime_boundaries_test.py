@@ -1,6 +1,7 @@
 """Model isolation, optional backend import and Windows logging CPU contracts."""
 import ast
 from contextlib import ExitStack
+from dataclasses import dataclass, replace
 import importlib
 import io
 import logging
@@ -15,7 +16,7 @@ from types import ModuleType, SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
-from support import SOURCE as SITE
+from support import SOURCE as SITE, source_path
 ROOT = Path(__file__).resolve().parents[1]
 runpy.run_path(ROOT / "scripts/load_source_package.py")["load"]()
 from _rtx_spark.runtime.depth import get_depth_helper  # noqa: E402
@@ -99,6 +100,45 @@ def backend_support_function():
 
 
 class DepthBoundaryTests(unittest.TestCase):
+    def test_capture_and_dispatch_with_fixed_and_variable_draft_depths(self):
+        graph_path = source_path("vllm/v1/worker/gpu/spec_decode/target_dependent_ar/cudagraph_utils.py")
+        schedule = runpy.run_path(str(source_path("vllm/v1/spec_decode/dynamic/utils.py")))
+
+        @dataclass(frozen=True)
+        class Descriptor:
+            cg_mode: str = "full"
+
+        class Capture:
+            def capture(self, forward, description):
+                self.graphs = set(self._capture_descs["full"])
+
+        # Execute the speculator's descriptor selection with a CPU capture sink.
+        nodes = [node for node in ast.parse(graph_path.read_bytes()).body if isinstance(node, ast.ClassDef)]
+        annotations = ast.parse("from __future__ import annotations").body
+        scope = {"CudaGraphManager": Capture, "BatchExecutionDescriptor": Descriptor,
+                 "dataclass": dataclass, "replace": replace, "CUDAGraphMode": NS(FULL="full", NONE="none"),
+                 "build_dynamic_sd_schedule_lookup": schedule["build_dynamic_sd_schedule_lookup"]}
+        exec(compile(ast.Module(body=annotations + nodes, type_ignores=[]), str(graph_path), "exec"), scope)
+
+        for depths, by_batch, expected in (
+            ([3], None, [None]),
+            ([3, 4, 5, 6, 7], None, [7, 6, 5, 4, 3]),
+            (None, [(1, 1, 3), (2, 4, 2)], [3, 2]),
+        ):
+            with self.subTest(depths=depths, schedule=by_batch):
+                manager = scope["SpeculatorCudaGraphManager"]()
+                manager.max_num_reqs = 4
+                manager._mbx_depth = NS(full_depths=lambda k: depths) if depths else None
+                manager.vllm_config = NS(num_speculative_tokens=max(depths) if depths else 3,
+                                         speculative_config=NS(num_speculative_tokens_per_batch_size=by_batch))
+                desc = Descriptor()
+                manager._capture_descs = {"full": [desc]}
+                manager.capture(None, None, None, None, None, None, specialize_spec_tokens=True)
+                captured = manager._capture_descs["full"]
+                self.assertEqual([getattr(d, "num_speculative_tokens", None) for d in captured], expected)
+                for depth, graph in zip(expected, captured, strict=True):
+                    self.assertEqual(manager.specialize_spec_tokens(desc, depth or 3), graph)
+
     def test_non_qwen_no_spec_dflash_and_mismatched_architecture_never_import_helper(self):
         original = __import__("builtins").__import__
         def guarded(name, *args, **kwargs):

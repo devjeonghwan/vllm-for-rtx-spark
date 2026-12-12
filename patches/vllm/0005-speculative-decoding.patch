@@ -694,7 +694,7 @@ index d86a0b0351f05073ebecf59af06e68cdcb1ad96c..9341ad14421654d56f294736a1d40c80
              self.acceptance_estimator.step(idx_mapping, num_sampled, num_rejected)
  
 diff --git a/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/cudagraph_utils.py b/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/cudagraph_utils.py
-index a7d3eb52b54969a13698afd9e734c9d4533ae767..fdf25bfabbd5a6f8259f692ec6a8afb943354886 100644
+index a7d3eb52b54969a13698afd9e734c9d4533ae767..4b651db595600f67862e409a9ef20d9e10689c52 100644
 --- a/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/cudagraph_utils.py
 @@ -19,6 +19,8 @@ from vllm.v1.worker.gpu.model_states.interface import ModelState
@@ -722,7 +722,7 @@ index a7d3eb52b54969a13698afd9e734c9d4533ae767..fdf25bfabbd5a6f8259f692ec6a8afb9
 +                ]
 +                for mode, descs in self._capture_descs.items()
 +            }
-+        elif specialize_spec_tokens:
++        elif specialize_spec_tokens and not _mbx_ks:
              speculative_config = self.vllm_config.speculative_config
              assert speculative_config is not None
              dense_schedule = build_dynamic_sd_schedule_lookup(
