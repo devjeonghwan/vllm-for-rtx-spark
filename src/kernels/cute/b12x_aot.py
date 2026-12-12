@@ -52,7 +52,7 @@ def _dense_packet(lhs, rhs, out=None, *, alpha=None, expected_m=None, stream=Non
     global _original_dense_signature
     if _original_dense_signature is None:
         path = ORIGINAL / '_lib/dense_gemm.py'
-        tree = ast.parse(path.read_text())
+        tree = ast.parse(path.read_text(encoding="utf-8"))
         node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'dense_gemm')
         node.body = [ast.Pass()]
         node.decorator_list = []
@@ -271,7 +271,7 @@ def _load_original_host(torch):
     native_dense.dense_gemm_a16_reduce = _dense_reduce
     native_dense.dense_gemm = _dense_quantized
     path = ORIGINAL / "_lib/dense_gemm.py"
-    tree = ast.parse(path.read_text(), filename=str(path))
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     alpha_nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                    and node.name in ("_cached_alpha_one", "_empty_dense_gemm_output")]
     alpha_body = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *alpha_nodes], type_ignores=[])
@@ -325,7 +325,7 @@ def _load_original_host(torch):
     for fullname in order:
         relative = paths[fullname]
         path = ORIGINAL / relative
-        tree = ast.parse(path.read_text(), filename=str(path))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         selection = selections[relative]
         nodes = [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                  and (isinstance(selection, str) or node.name in selection)]
